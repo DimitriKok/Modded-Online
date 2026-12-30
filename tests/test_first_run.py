@@ -41,14 +41,15 @@ TEXT_1 = ("This mod has used ai heavily in the development in it; thus, it will 
           "them there. Do not report any bugs to other mod creators if you have modded "
           "online enabled.")
 TEXT_2 = ("Desyncs and Crashes are prone to happen. Do we have permission to automatically "
-          "send any errors into the community discord server. No personal information is "
-          "shared.")
+          "send any errors into the community discord server. They come with the names of "
+          "the players in the room and the list of your mods. IP addresses and the name of "
+          "your Windows account are taken out.")
 TEXT_3 = ("Some mods use custom save data. Right now, we do not interfere with any mods "
           "files; thus, any progress you make in modded online does not transfer to the "
           "mod. There is a sync data button in modded online setting or you can opt to "
           "enable automatic save syncing. Do you want to enable Automatic Syncing?")
-RESTART_TEXT = ("Restart the game for this change to take effect. Playlunky only loads mods "
-                "when the game starts.")
+RESTART_TEXT = ("Mods and what you have reached in them are only loaded when the game starts, so restart it "
+                "once. Go to the main menu first and close the game there.")
 
 ENV = """
 function rgba(r, g, b, a) return (r << 24) | (g << 16) | (b << 8) | a end
@@ -70,6 +71,8 @@ screenNow = SCREEN.MENU
 function get_local_state() return { screen = screenNow, loading = FADE.NONE } end
 saved = {}
 inRun = false
+released = false
+function IsRelease() return released end
 Network = {
     config = { hideRoomCode = false, testPlayer = 0, autoSendLogs = false, autoSyncSave = false,
                firstRunDone = false },
@@ -79,6 +82,7 @@ Network = {
                               firstRunDone = c.firstRunDone }
     end,
     MAX_TEST_PLAYERS = 3,
+    testPlayers = function() return released and 0 or math.floor(tonumber(Network.config.testPlayer) or 0) end,
     launchTestPlayer = function() end,
     stopTestPlayers = function() end,
     isInRun = function() return inRun end,

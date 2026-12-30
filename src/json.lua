@@ -9,21 +9,52 @@ local ESCAPES = {
     ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t",
 }
 
+--- Every letter outside ASCII, as UTF-8 writes it.
+local LETTERS = {
+    "^[\xC2-\xDF][\x80-\xBF]",
+    "^\xE0[\xA0-\xBF][\x80-\xBF]",
+    "^[\xE1-\xEC\xEE\xEF][\x80-\xBF][\x80-\xBF]",
+    "^\xED[\x80-\x9F][\x80-\xBF]",
+    "^\xF0[\x90-\xBF][\x80-\xBF][\x80-\xBF]",
+    "^[\xF1-\xF3][\x80-\xBF][\x80-\xBF][\x80-\xBF]",
+    "^\xF4[\x80-\x8F][\x80-\xBF][\x80-\xBF]",
+}
+
+--- A run of bytes from 128 on, with whatever is no whole letter written out byte by byte. JSON is Unicode,
+--- and the relay does not take a message with anything else in it. A name cut off in the middle of a letter
+--- did that, and the folder of a mod in a Windows code page: with either in the hello nobody could connect
+--- (dev132).
+--- @param run string
+--- @return string
+local function wholeLetters(run)
+    local out, pos = {}, 1
+    while pos <= #run do
+        local letter = nil
+        for i = 1, #LETTERS do
+            letter = letter or run:match(LETTERS[i], pos)
+        end
+        out[#out + 1] = letter or string.format("\\u%04x", run:byte(pos))
+        pos = pos + (letter ~= nil and #letter or 1)
+    end
+    return table.concat(out)
+end
+
 --- The escape scan, hoisted out of the gsub so the common case skips it. Every key
 --- in the wire protocol is one or two plain letters and an input packet goes out
 --- every frame (plus a resend every 40 ms), so this ran a closure-driven gsub over
 --- "s", "f", "i" hundreds of times a second to change nothing. Byte-identical: the
 --- pattern is the SAME character class, so when it does not match, gsub would have
---- returned the string unchanged.
+--- returned the string unchanged. Bytes from 128 on are in it since dev132.
 --- @param s string
 --- @return string
 local function encodeString(s)
-    if s:find("[%z\1-\31\\\"]") == nil then
+    if s:find("[%z\1-\31\\\"\128-\255]") == nil then
         return "\"" .. s .. "\""
     end
-    return "\"" .. s:gsub("[%z\1-\31\\\"]", function(c)
+    s = s:gsub("[%z\1-\31\\\"]", function(c)
         return ESCAPES[c] or string.format("\\u%04x", c:byte())
-    end) .. "\""
+    end)
+    return "\"" .. s:gsub("[\128-\255]+", wholeLetters) .. "\""
 end
 
 --- @param t table
@@ -53,6 +84,11 @@ function module.encode(value)
         -- float-to-integer conversion which can fail on some runtimes
         if value % 1 == 0 and value == value and math.abs(value) < 2 ^ 53 then
             return string.format("%.0f", value)
+        end
+        -- JSON has no word for these. "nan" in a reliable event was one that nobody could read: it was said
+        -- again for ever, and nothing after it got through (dev132).
+        if value ~= value or value == math.huge or value == -math.huge then
+            return "null"
         end
         return string.format("%.10g", value)
     elseif kind == "string" then
@@ -180,8 +216,10 @@ parseValue = function(parser)
             parser.pos = parser.pos + 1
             return arr
         end
+        local n = 0
         while true do
-            arr[#arr + 1] = parseValue(parser)
+            n = n + 1
+            arr[n] = parseValue(parser) -- a null keeps its place: what comes after it is not for it
             skipWhitespace(parser)
             local sep = parser.s:sub(parser.pos, parser.pos)
             parser.pos = parser.pos + 1

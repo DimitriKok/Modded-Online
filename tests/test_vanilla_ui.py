@@ -199,8 +199,109 @@ def test_the_middle_hint_never_runs_into_the_others(engine):
         x = (d["x"] + 1) * 960
         return {0: (x, x + w), 1: (x - w / 2, x + w / 2), 2: (x - w, x)}[d["align"]]
 
-    left, middle, right = span("ESC / B  Back"), span("LEFT / RIGHT  Change"), span("Z / A  Select")
-    assert left[1] < middle[0] and middle[1] < right[0], (left, middle, right)
+    left, right = span("ESC / B  Back"), span("Z / A  Select")
+    drawn = texts(vanilla)
+    middle = drawn[drawn.index("Z / A  Select") + 1:]
+    assert " ".join(middle).split() == "LEFT / RIGHT Change".split()
+    for l, r in map(span, middle):
+        assert left[1] < l and r < right[0], (left, (l, r), right)
+
+
+# --------------------------------------------------- the line between the hints
+
+LONG = ("The room plays 'fyi.some-mod-with-a-name', which is not in your Mods/Packs. Install it, tick it under"
+        " Modded Online in Playlunky's options and restart the game.")
+NOTE = ("'Some Mod 2.5' runs by itself. Tick it under Modded Online in Playlunky's options, or switch it off in"
+        " Modlunky and restart the game")
+
+
+def middle_lines(vanilla):
+    """What stands between the two hints: every line's text, its box in 1080p pixels and the size of its capitals."""
+    drawn = [d for d in vanilla if d["kind"] == "text"]
+    left = next(i for i, d in enumerate(drawn) if d["text"].startswith("ESC"))
+    out = []
+    for d in drawn[left + 2:]:
+        size, width = cap_px(d), len(d["text"]) * d["scale"] / 0.001 * 0.02 * 960
+        assert d["align"] == 1
+        x, y = (d["x"] + 1) * 960, (1 - d["y"]) * 540 + size / 2   # (the stub draws from a capital's top)
+        out.append((d["text"], (x - width / 2, y - size / 2, x + width / 2, y + size / 2), size))
+    return out
+
+
+def beside(vanilla):
+    """Where the left hint ends and the right one begins."""
+    ends = {}
+    for d in vanilla:
+        if d["kind"] == "text" and d["text"] in ("ESC / B  Back", "Z / A  Select"):
+            width = len(d["text"]) * d["scale"] / 0.001 * 0.02 * 960
+            x = (d["x"] + 1) * 960
+            ends[d["align"]] = x + width if d["align"] == 0 else x - width
+    return ends[0], ends[2]
+
+
+@pytest.mark.parametrize("text", [LONG, NOTE, "a " * 200, "word" * 12 + " and more " * 12])
+def test_a_long_message_goes_into_lines_that_can_be_read(engine, text):
+    """Until dev132 it was made as small as it took to fit into one: 5 px capitals."""
+    engine.lua("Network.lastError = [[%s]]" % text)
+    vanilla, _ = open_vanilla(engine)
+    lines = middle_lines(vanilla)
+    assert " ".join(t for t, _, _ in lines).split() == ("! " + text).split()
+    left, right = beside(vanilla)
+    for _, (l, t, r, b), size in lines:
+        assert left < l and r < right and 880 < t and b < 1070, (l, t, r, b)
+        assert size >= (15 if text in (LONG, NOTE) else 9)
+    boxes = [box for _, box, _ in lines]
+    assert all(above[3] < below[1] for above, below in zip(boxes, boxes[1:])), "lines run into each other"
+    centre = (boxes[0][1] + boxes[-1][3]) / 2
+    assert centre == pytest.approx(975, abs=1)
+
+
+def test_a_short_message_stays_as_it_was(engine):
+    engine.lua("Network.lastError = 'That room is full'")
+    vanilla, _ = open_vanilla(engine)
+    [(text, box, size)] = middle_lines(vanilla)
+    assert (text, size) == ("! That room is full", pytest.approx(20)) and (box[1] + box[3]) / 2 == pytest.approx(975)
+
+
+def test_what_is_wrong_with_the_mods_is_said_when_nothing_else_is(engine):
+    engine.lua("asked = 0; SetupUI = { note = function() asked = asked + 1; return note end }; note = [[%s]]" % NOTE)
+    said = "! " + NOTE
+    vanilla, _ = open_vanilla(engine)
+    assert " ".join(t for t, _, _ in middle_lines(vanilla)) == said
+    engine.lua("Network.lastError = 'That room is full'")
+    vanilla, _ = engine.frame()
+    assert [t for t, _, _ in middle_lines(vanilla)] == ["! That room is full"]
+    engine.lua("Network.lastError = nil; note = nil")
+    vanilla, _ = engine.frame()
+    assert " ".join(t for t, _, _ in middle_lines(vanilla)) == said, "it is asked once, when the menu opens"
+    assert engine.eval("asked") == 1
+    engine.lua("NetMenuUI.close()")
+    engine.gui(ms=1000)
+    vanilla, _ = open_vanilla(engine)
+    assert middle_lines(vanilla) == [] and engine.eval("asked") == 2
+
+
+@pytest.mark.parametrize("setup", ["SetupUI = nil", "SetupUI = { note = function() error('no such file') end }"])
+def test_the_menu_opens_whatever_the_setup_does(engine, setup):
+    engine.lua(setup)
+    vanilla, _ = open_vanilla(engine)
+    assert "Host" in texts(vanilla) and middle_lines(vanilla) == []
+
+
+@pytest.mark.parametrize("where", ["Network.lastError = [[%s]]", "SetupUI = { note = function() return [[%s]] end }"])
+def test_the_other_look_has_it_in_lines_as_well(engine, where):
+    engine.lua(where % LONG)
+    open_menu(engine)
+    engine.gui()
+    drawn = [engine.eval("drawn[%d]" % i) for i in range(1, int(engine.eval("#drawn")) + 1)]
+    first = next(i for i, d in enumerate(drawn) if str(d["text"]).startswith("! "))
+    lines = drawn[first:]
+    assert len(lines) > 1 and " ".join(str(d["text"]) for d in lines) == "! " + LONG
+    for d in lines:
+        width = engine.eval("draw_text_size")(d["size"], d["text"])[0]
+        assert -0.46 <= d["x"] and d["x"] + width <= 0.46, "beside the panel"
+    ys = [d["y"] for d in lines]
+    assert ys == sorted(ys, reverse=True) and ys[-1] > -1, "off the screen"
 
 
 def test_arrows_only_on_a_row_left_and_right_change(engine):
@@ -379,3 +480,15 @@ def test_chat_in_the_games_font(tmp_path):
     vanilla, gui = engine.frame(screen="CAMP")
     assert "[T] chat" in texts(vanilla)
     assert "[T] chat" not in gui
+
+
+def test_auto_resync_explains_the_cost_before_opt_in(engine):
+    open_settings(engine)
+    for _ in range(2):
+        engine.update("UP")
+        engine.update()
+    engine.gui(ms=50)
+    vanilla, _ = engine.frame()
+    words = texts(vanilla)
+    assert "Auto Resync Floor" in words
+    assert "Restarts the floor if all opt in" in words

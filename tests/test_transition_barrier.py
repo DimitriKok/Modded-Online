@@ -25,26 +25,32 @@ EVENT_SYNC = (PACK / "src" / "eventSync.lua").read_text(encoding="utf-8")
 NL = chr(10)
 
 
+def _part(start, last):
+    """From `start` to the end of the function `last`."""
+    end = EVENT_SYNC.index(NL + "end" + NL, EVENT_SYNC.index(last)) + len(NL + "end" + NL)
+    return EVENT_SYNC[EVENT_SYNC.index(start):end]
+
+
 def _block():
-    start = EVENT_SYNC.index("local tbar = {")
-    marker = "function module.holdTransitionExit()"
-    end = EVENT_SYNC.index(NL + "end" + NL, EVENT_SYNC.index(marker)) + len(NL + "end" + NL)
-    return EVENT_SYNC[start:end]
+    return (_part("function module.warpIsUnderWay()", "function module.warpIsUnderWay()")
+            + _part("local MENU_SCREENS = {}", "function module.noteGoing(state)")
+            + _part("local tbar = {", "function module.holdTransitionExit()"))
 
 
 ENV = """
 runActive = true
-SCREEN = {TRANSITION = 13, LEVEL = 12}
+SCREEN = {TRANSITION = 13, LEVEL = 12, OPTIONS = 5, PLAYER_PROFILE = 6, LEADERBOARD = 7}
 FADE = {NONE = 0}
 nowValue = 0
 suppressWarpUntil = 0 -- an upvalue of the whole file: when our own warp is in flight
 sent = {}
 logLines = {}
-stateTable = {screen = 13, screen_next = 12, level_count = 4, loading = 2}
+stateTable = {screen = 13, screen_next = 12, level_count = 4, loading = 2, pause = 0}
 function get_ms() return nowValue end
 function get_local_state() return stateTable end
 module = {}
 DesyncLog = {event = function(fmt) logLines[#logLines + 1] = fmt end}
+InputSync = {wiped = function() return false end} -- whoever stands on a transition is alive
 Network = {
     isInRun = function() return true end,
     slot = 1,
@@ -291,3 +297,26 @@ def test_the_warp_window_is_the_one_our_warps_open():
     body = event_sync[at:event_sync.index("\nend\n", at)]
     assert "suppressWarpUntil = get_ms() + 3000" in body
     assert body.index("suppressWarpUntil = get_ms() + 3000") < body.index("warp(dest.w, dest.l, dest.t)")
+
+
+def test_a_player_who_has_left_is_not_waited_for():
+    """Room XYSS (dev94): player 2's game closed as they went through the exit of 1-1.
+    The relay dropped them (player_left: marked gone, still in the run's roster), and
+    player 1 and the server reached the transition and stood there, "waiting for the
+    other players before leaving", for a ready that could never come -- until the
+    20 s give-up, a frozen screen with no way out for the one player still playing."""
+    rt = runtime()
+    rt.execute("InputSync.isGone = function(netSlot) return netSlot == 2 end")
+    leaving(rt)
+    assert not held(rt), "held on the transition for a player who has left the run"
+    assert rt.eval("module.transitionHolding()") is False
+
+
+def test_everyone_still_in_the_run_is_waited_for():
+    rt = runtime()
+    rt.execute("InputSync.isGone = function(netSlot) return false end")
+    leaving(rt)
+    assert held(rt), "a player who is still playing was not waited for"
+    rt.execute("module.onTransitionReady({k = 4}, 2)")
+    frame(rt)
+    assert not held(rt)

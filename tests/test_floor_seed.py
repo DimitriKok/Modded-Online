@@ -192,3 +192,34 @@ def test_a_seed_we_cannot_read_is_replaced_and_said_without_failing():
     peer.execute("enforceLevelSeed(true)")
     assert int(peer.eval("sets")) == 1
     assert "ours was ?" in lines(peer)[0]
+
+
+def test_first_load_seed_is_shared_only_until_a_fresh_floor_engages():
+    rt = lupa.LuaRuntime(unpack_returned_tuples=True)
+    rt.execute("module = {}; runActive = true; pendingRunSeed = { 0xF553AF10, 1 }; levelOrdinal = 0\n"
+               + extract("function module.freshLoadSeed()"))
+    assert rt.eval("module.freshLoadSeed()") == 0xF553AF10
+    rt.execute("levelOrdinal = 1")
+    assert rt.eval("module.freshLoadSeed()") is None
+    rt.execute("levelOrdinal = 0; pendingRunSeed = nil")
+    assert rt.eval("module.freshLoadSeed()") is None
+
+
+def test_an_old_floor_regen_request_cannot_restart_the_next_1_1():
+    rt = lupa.LuaRuntime(unpack_returned_tuples=True)
+    rt.execute("""
+        module = { runToken = 78 }
+        runActive, awaitingRestartUntil, lastResyncMs = true, 0, 0
+        Network = { slot = 5, isWorldHost = function() return true end, isInRun = function() return true end }
+        function get_ms() return 12000 end
+        SCREEN, FADE = { LEVEL = 12 }, { NONE = 0 }
+        function get_local_state() return { screen = SCREEN.LEVEL, loading = FADE.NONE } end
+        currentFloor, currentFloorSeed = { w = 1, l = 1 }, { 10, 20 }
+        warps = 0
+        function broadcastFloorWarp() warps = warps + 1; return true end
+    """ + extract("function module.sameRun(r)") + extract("local function onResyncReq(") + """
+        onResyncReq({regen = 1, w = 1, l = 1, r = 77}, 1)
+        old = warps
+        onResyncReq({regen = 1, w = 1, l = 1, r = 78}, 1)
+    """)
+    assert rt.eval("old") == 0 and rt.eval("warps") == 1

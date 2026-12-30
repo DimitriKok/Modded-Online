@@ -106,6 +106,7 @@ local function entName(id)
     end
     return entNameById[id] or ("ID_" .. tostring(id))
 end
+module.entName = entName -- for a line written elsewhere (inputSync's spelunker journal)
 
 --- Append one already-formatted line, stamped with wall clock + sim clock.
 ---
@@ -267,6 +268,42 @@ if MO_TRACE == nil then MO_TRACE = false end
 --- pumps) are registered unconditionally and run outside a run too, so there is
 --- always something to mark.
 local traceFileOn = false
+
+-- How much of a hosted mod the trace marks (dev105).
+--
+-- Until dev105 every call of every hosted callback wrote two marks, each a seek, a
+-- write and a flush of the file. A content mod is called hundreds of times a frame:
+-- 2.5 runs about 26 per-entity callbacks of some fifteen kinds, and a hundred hooks
+-- a pass. Room ZMAQ's logs measured what that costs, on the same callback
+-- (`giantFrog.lua:79`) at the same moment: 2 us a call on the player with no
+-- `mo_trace.on`, 15 to 28 us on the player with it, 30 to 60 us on the simulation
+-- server with it. The server's game ran world 2 at 24 to 43 frames a second, and
+-- the players, who wait for a server 180 frames behind, froze for 0.7 s every two to
+-- three seconds. In room JOSE the same box paid 15 us a call and just kept up.
+--
+-- So `mo_trace.on` alone is the LIGHT trace: our own callbacks are marked as before,
+-- and a hosted mod's are marked once per run of them, `IN+ <the first one>`: the
+-- process died in that hosted callback, in a hosted callback after it, or in the
+-- engine between them, before the next callback of ours. A line `full` in
+-- `mo_trace.on` marks every hosted callback singly, as before dev105: for a crash
+-- the light trace has put in a run of hosted callbacks, and that comes back.
+local traceFull = false
+
+--- Does `mo_trace.on` ask for every hosted callback to be marked singly?
+--- @return boolean
+local function traceFlagFull()
+    local full = false
+    pcall(function()
+        local f = io.open(PackPath("mo_trace.on"), "r")
+        if f ~= nil then
+            local text = f:read("*a") or ""
+            f:close()
+            full = text:lower():find("full", 1, true) ~= nil
+        end
+    end)
+    return full
+end
+
 do
     -- Inline rather than via `fileExists`, which is defined much further down with
     -- the session machinery. `mo_log.off` still wins: it means "write NOTHING".
@@ -283,6 +320,7 @@ do
     end
     if not present("mo_log.off") then
         traceFileOn = present("mo_trace.on")
+        traceFull = traceFileOn and traceFlagFull()
     end
 end
 
@@ -435,10 +473,17 @@ local function traceWriteBody(prefix, name)
     traceHandle:flush()
 end
 
+-- the last mark written is a light one for a run of hosted callbacks (`IN+`): the
+-- hosted callbacks after it write nothing until a mark of ours has been written
+local hostedRunOpen = false
+module.traceStats = { marks = 0, hostedSkipped = 0 }
+
 local function traceWrite(prefix, name)
     if traceHandle == nil then
         return
     end
+    hostedRunOpen = false
+    module.traceStats.marks = module.traceStats.marks + 1
     pcall(traceWriteBody, prefix, name)
 end
 
@@ -461,6 +506,88 @@ function module.frameDone(name)
         return
     end
     traceWrite("OUT", name)
+end
+
+-- Room BSKU: the last line on player 1's machine said its dead spelunker
+-- disappeared at 25:809. The light trace named only the first of a whole pass
+-- of PRE_UPDATE callbacks. On just that engine frame, mark each one. Bound the
+-- work even if the frame counter stalls. Keep full tracing an explicit option.
+local detailFrame, detailLeft = nil, 0
+function module.traceDisappearance(player, seq, offset)
+    if not traceActive() or traceFull then
+        return
+    end
+    local ok, frame = pcall(get_frame)
+    if ok and type(frame) == "number" and frame ~= detailFrame then
+        detailFrame, detailLeft = frame, 512
+        module.traceNote("p%d gone at %d:%d, tracing individual callbacks this frame", player, seq, offset)
+    end
+end
+
+--- The same for a level's teardown, layer by layer (dev116). Rooms UVLQ, NQQR and FVSF
+--- each lost a game in one, and a light trace leaves the phase or the first of a run of
+--- hosted callbacks there. This leaves the one that was running, or the last to have
+--- returned to the engine. Over with the teardown. A hook a mod put on an entity itself
+--- (`ent:set_pre_dtor(...)`) does not come through us and leaves no mark.
+--- @param on boolean
+local function traceTeardown(on)
+    local ok, frame = pcall(get_frame)
+    if ok and type(frame) == "number" then
+        detailFrame, detailLeft = frame, on and 512 or 0
+    end
+end
+
+local function markingDetail()
+    if detailLeft == 0 then
+        return false
+    end
+    local ok, frame = pcall(get_frame)
+    if not ok or frame ~= detailFrame then
+        detailLeft = 0
+        return false
+    end
+    detailLeft = detailLeft - 1
+    return true
+end
+
+--- A hosted mod's callback is starting (Callbacks.hosted, determinism's ordered
+--- passes). With `full` in mo_trace.on it is marked like one of ours. Otherwise the
+--- first of a run of them is marked `IN+`, and the rest write nothing (see "how much
+--- of a hosted mod the trace marks").
+--- @param name string
+--- @return boolean # it was marked singly: say when it is done (hostedDone)
+function module.hostedMark(name)
+    if not traceActive() then
+        return false
+    end
+    if traceFull or markingDetail() then
+        module.frameMark(name)
+        return true
+    end
+    if hostedRunOpen then
+        module.traceStats.hostedSkipped = module.traceStats.hostedSkipped + 1
+        return false
+    end
+    if traceHandle == nil then
+        traceOpen()
+    end
+    traceWrite("IN+", name)
+    hostedRunOpen = true
+    return false
+end
+
+--- ...and it finished: marked only where hostedMark marked it singly.
+--- @param name string
+function module.hostedDone(name)
+    if traceFull and traceActive() then
+        traceWrite("OUT", name)
+    end
+end
+
+--- Is every hosted callback marked singly (`full` in mo_trace.on)?
+--- @return boolean
+function module.traceFull()
+    return traceFull and traceActive()
 end
 
 --- Periodic "Modded Online is loaded and idle" mark. Cheap enough at one line
@@ -594,6 +721,7 @@ local function fileExists(path)
 end
 
 function module.init()
+    detailFrame, detailLeft = nil, 0
     if not MO_LOG then
         logPath = nil
         writeReset()
@@ -618,6 +746,7 @@ function module.init()
     -- Detect the per-frame trace flag file (see traceActive). Checked here rather
     -- than every frame; a truthy result is cached for the session.
     traceFileOn = fileExists(TRACE_FLAG_PATH)
+    traceFull = traceFileOn and traceFlagFull()
     dumpFileOn = fileExists(DUMP_FLAG_PATH)
     -- Read how the last session ended BEFORE the first run of this launch
     -- truncates the file, then report it in the new header. Only on the first
@@ -719,6 +848,21 @@ function module.init()
                     end
                 end)
                 f:write("inputdelay=" .. delayFrames .. " frames\n")
+                f:write("inputepoch=" .. tostring(Network and Network.inputEpoch or "none") .. "\n")
+                f:write("serverfloors=" .. (Network and Network.serverFloors and "on" or "off") .. "\n")
+                f:write("servergear=" .. (Network and Network.serverGear and "on" or "off") .. "\n")
+                f:write("serversupplies=" .. (Network and Network.serverSupplies and "on" or "off") .. "\n")
+                f:write("serverhealth=" .. (Network and Network.serverHealth and "on" or "off") .. "\n")
+                f:write("servergold=" .. (Network and Network.serverGold and "on" or "off") .. "\n")
+                f:write("shareddice=" .. (Network and Network.sharedDice and "on" or "off") .. "\n")
+                f:write("servertakes=" .. (Network and Network.serverTakes and "on" or "off") .. "\n")
+                f:write("serverworld=" .. (Network and Network.serverWorld and "on" or "off") .. "\n")
+                -- a late player's input is decided by the relay, and nobody waits (InputSync, module.cover)
+                f:write("lateinput=" .. (Network and Network.lateInputs and "on" or "off") .. "\n")
+                -- the relay compares the games of this run (server/referee.py)
+                f:write("referee=" .. tostring(Network and Network.refLevel or 0) .. "\n")
+                -- players come into this run at a door (src/joins.lua)
+                f:write("joins=" .. (Network and Network.joins and "on" or "off") .. "\n")
                 -- Each pack's whole persisted save (progress: unlocks, achievements,
                 -- tutorial flags). A mod that branches on its OWN progress builds a
                 -- different world per machine — the HD mod's unlock system did — and
@@ -755,7 +899,11 @@ function module.init()
                 end
                 f:write("profile=" .. profiling .. "\n")
                 f:write("frametrace=" .. (traceActive() and "ON" or "off")
-                    .. (traceFileOn and " (mo_trace.on present)" or "") .. "\n")
+                    .. (traceFileOn and " (mo_trace.on present)" or "")
+                    .. (traceActive() and (traceFull
+                        and ", full: every hosted callback marked singly (slow with a big mod)"
+                        or ", light: a run of hosted callbacks is one IN+ mark"
+                            .. " (a line `full` in mo_trace.on marks each)") or "") .. "\n")
                 -- Whether the in-level layer doors were disabled this session, so
                 -- a crash test (mo_nolayerdoors.on) is unambiguous in the capture.
                 local layerDoors = "on"
@@ -807,6 +955,11 @@ function module.init()
                     -- ended (the time at the end of the line says which session)
                     f:write("*** PREVIOUS SESSION's last per-frame callback: "
                         .. frameMark .. "\n")
+                    if frameMark:sub(1, 3) == "IN+" then
+                        f:write("***   (IN+: it ended in that hosted callback, in a hosted"
+                            .. " callback after it, or in the engine between them -- a line"
+                            .. " `full` in mo_trace.on marks each one)\n")
+                    end
                 end
                 -- Everything that happened in the LOBBY, where there was no file to
                 -- put it in: the save-share exchange in full. Directly under the
@@ -1108,9 +1261,12 @@ function module.genPhase(label)
             end
             seeded = test_flag(st.quest_flags, bit) and "1" or "0"
         end)
-        module.line("gen[%s] w%d-%d th%d lc=%d pet=%s seeded=%s adv=%08X-%08X prng %s",
+        -- What the hosted mods' get_frame says, which has to be the same in both logs (dev139)
+        local det = rawget(_G, "Determinism")
+        local clk = det ~= nil and det.clockNow ~= nil and det.clockNow() or "-"
+        module.line("gen[%s] w%d-%d th%d lc=%d clk=%s pet=%s seeded=%s adv=%08X-%08X prng %s",
             label, st.world or -1, st.level or -1, st.theme or -1,
-            st.level_count or -1, pet, seeded,
+            st.level_count or -1, tostring(clk), pet, seeded,
             math.floor(a) & 0xFFFFFFFF, math.floor(b) & 0xFFFFFFFF,
             streams)
     end)
@@ -1136,7 +1292,7 @@ end
 --- @param s integer? # the lockstep seq of the floor, which names the incident
 function module.positionDesync(key, mineHash, theirHash, streak, s)
     module.line(
-        "*** POSITION DESYNC at %s: local hash %d vs remote %d (streak %d) — a mod moved a player non-deterministically",
+        "*** POSITION DESYNC at %s: local hash %d vs remote %d (streak %d)",
         key, mineHash, theirHash, streak)
     if LogShip ~= nil and LogShip.noteDesync ~= nil then
         pcall(LogShip.noteDesync, "POSITION DESYNC at " .. tostring(key), false, false, s)
@@ -1193,8 +1349,22 @@ end
 -- UVLQ's host: `OUT mod helpers2.lua:533` -- 2.5's PRE_LEVEL_DESTRUCTION wrapper --
 -- and nothing after it, so nothing to say how far into the teardown the engine got.
 -- Each phase of a load now leaves its own mark (`load:PRE_LAYER_DESTRUCTION 0`, ...),
--- and each screen change a line in crash_notes.txt. Nothing is written unless the
--- trace is armed (mo_trace.on).
+-- and each screen change a line in crash_notes.txt. Those are written only with the
+-- trace armed (mo_trace.on).
+--
+-- Since dev106 each phase is also a line in the desync log of a run, trace or no trace
+-- (`load: PRE_LEVEL_DESTRUCTION`, ...), but for the three eventSync brackets already
+-- (preLoadScreen, preLevelGeneration, postLevelGeneration). Room XPUI's simulation
+-- server stopped on a black screen leaving 2-1: its log ends `<< preLoadScreen`, the
+-- relay heard nothing more from it, and what could say how far the load had got was in
+-- two other files on that box, which a relaunch writes over. Room XWKS's server had
+-- stopped in a load the same way. The log is the one file that always comes back.
+module.LOAD_PHASES_LOGGED = {
+    PRE_LEVEL_DESTRUCTION = true, PRE_LAYER_DESTRUCTION = true, POST_LAYER_DESTRUCTION = true,
+    POST_LEVEL_DESTRUCTION = true, PRE_LEVEL_CREATION = true, PRE_LAYER_CREATION = true,
+    POST_LAYER_CREATION = true, PRE_LOAD_LEVEL_FILES = true, POST_LEVEL_CREATION = true,
+    POST_LOAD_SCREEN = true,
+}
 do
     local on = rawget(_G, "ON")
     local phases = {
@@ -1210,8 +1380,17 @@ do
             if event ~= nil then
                 local mark = "load:" .. phase
                 local screenChange = phase == "PRE_LOAD_SCREEN"
+                local logged = module.LOAD_PHASES_LOGGED[phase] == true
                 -- nothing is returned: PRE_LOAD_SCREEN reads a true as "skip the load"
                 set_callback(function(layer)
+                    if logged and logPath ~= nil then
+                        -- in the run's own log: how far a load that never ends got
+                        if type(layer) == "number" then
+                            pcall(module.line, "load: %s %d", phase, layer)
+                        else
+                            pcall(module.line, "load: %s", phase)
+                        end
+                    end
                     if not traceActive() then
                         return
                     end
@@ -1221,6 +1400,11 @@ do
                     end
                     module.frameMark(name)
                     module.frameDone(name)
+                    if phase == "PRE_LEVEL_DESTRUCTION" or phase == "PRE_LAYER_DESTRUCTION" then
+                        traceTeardown(true)
+                    elseif phase == "POST_LEVEL_DESTRUCTION" then
+                        traceTeardown(false)
+                    end
                     if screenChange then
                         pcall(function()
                             local st = get_local_state()

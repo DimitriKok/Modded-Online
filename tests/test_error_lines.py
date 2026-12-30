@@ -174,7 +174,7 @@ def test_a_callback_inside_a_determinism_wrapper_is_named_by_the_mods_function()
 
 
 def test_the_trace_names_the_mods_function_too(tmp_path):
-    rt = trace.host_runtime(tmp_path, flags=["mo_trace.on"])
+    rt = trace.host_runtime(tmp_path, flags=["mo_trace.on=full"])
     rt.execute("""
         Determinism = { innerOf = setmetatable({}, { __mode = 'k' }) }
         seenDuringCall = nil
@@ -193,7 +193,7 @@ def test_the_trace_names_the_mods_function_too(tmp_path):
 def test_reading_what_a_hosted_callback_returned_cannot_raise(tmp_path):
     """With the trace on, a returned table is read for crash_notes.txt -- and reading
     it runs the mod's metamethods. One that throws must not become our error."""
-    rt = trace.host_runtime(tmp_path, flags=["mo_trace.on"])
+    rt = trace.host_runtime(tmp_path, flags=["mo_trace.on=full"])
     rt.execute("""
         weird = setmetatable({}, { __len = function() error('no length') end })
         returner = function() return weird end
@@ -213,7 +213,7 @@ def test_the_previous_sessions_last_mark_survives_this_sessions_first(tmp_path):
     before anything read it."""
     (tmp_path / "crash_frame.txt").write_text(PRIOR + " " * 40 + "\n", encoding="utf-8")
     (tmp_path / "crash_notes.txt").write_text("[14:05:36] a note\n", encoding="utf-8")
-    rt = trace.runtime(tmp_path, flags=["mo_trace.on"])
+    rt = trace.runtime(tmp_path, flags=["mo_trace.on=full"])
     rt.eval("DesyncLog.frameMark")("guiframe:netCore")  # truncates crash_frame.txt
     assert PRIOR not in (tmp_path / "crash_frame.txt").read_text(encoding="utf-8")
     rt.execute("DesyncLog.init()")
@@ -234,7 +234,7 @@ def test_a_session_that_does_not_trace_leaves_the_files_alone(tmp_path):
 
 
 def test_no_trace_file_no_line(tmp_path):
-    rt = trace.runtime(tmp_path, flags=["mo_trace.on"])
+    rt = trace.runtime(tmp_path, flags=["mo_trace.on=full"])
     rt.execute("DesyncLog.init()")
     header = (tmp_path / "desync_log.txt").read_text(encoding="utf-8")
     assert "PREVIOUS SESSION's last per-frame callback" not in header

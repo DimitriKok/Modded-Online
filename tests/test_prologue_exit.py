@@ -1,5 +1,8 @@
 """Leaving the camp through its main exit ends hdmod's prologue, online too.
 
+Since dev137 src/saveShare.lua ends it for everybody and with any mod (tests/test_prologue_ends.py), before the adapter that is tested here
+is asked. It stays as it was.
+
 hdmod's prologue lives in the engine's `savegame.tutorial_state` (0 nothing, 1 journal
 got, 2 key spawned, 3 door unlocked, 4 complete), and `camplib.is_prologue_active()`
 is `tutorial_state <= 2`. hdmod never writes it: the engine moves it on when the key

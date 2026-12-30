@@ -16,7 +16,7 @@
 ---     MATCHMAKING, DISCORD
 ---     SETTINGS -> HIDE ROOM CODE / TEST PLAYERS / SYNC SAVE DATA /
 ---                 AUTOMATICALLY SEND LOGS / AUTOMATICALLY SYNC DATA /
----                 ENABLE DEBUG MESSAGES
+---                 ENABLE DEBUG MESSAGES / AUTO RESYNC FLOOR
 ---     VANILLA ONLINE -> the game's own Online menu (with the takeover only)
 ---
 --- Hosting/joining waits on a CONNECTING page, then launches the game's play flow:
@@ -80,6 +80,26 @@ local function drawCentered(ctx, cx, y, size, text, color)
     ctx:draw_text(cx - textWidth(size, text) / 2, y, size, text, color)
 end
 
+--- `text` broken into lines no wider than `width` at `size`. A word longer than
+--- the whole width gets a line of its own rather than being cut.
+--- @return string[]
+local function wrapText(size, text, width)
+    local lines, line = {}, ""
+    for word in text:gmatch("%S+") do
+        local candidate = line == "" and word or (line .. " " .. word)
+        if line ~= "" and textWidth(size, candidate) > width then
+            lines[#lines + 1] = line
+            line = word
+        else
+            line = candidate
+        end
+    end
+    if line ~= "" then
+        lines[#lines + 1] = line
+    end
+    return lines
+end
+
 --- Room code for display: masked to same-length asterisks when the streamer
 --- "hide room code" option is on, so it never shows on a stream. The player
 --- already knows their own code; this only affects what's drawn.
@@ -131,6 +151,7 @@ local editBuffer = ""
 local roomCode = ""
 local openedMs = nil    --- @type number? # when the menu last opened
 local releaseUntilMs = nil --- @type number? # the keyboard stays ours until then
+local setupNote = nil   --- @type string? # what is wrong with the choice of mods (SetupUI.note), when it opened
 local lastGuiMs = nil   --- @type number? # the last GUI frame, for capturing()
 
 --- SELECT and BACK are ignored this long after the menu opens. The press that opened
@@ -372,8 +393,9 @@ local PARENT = {
 --- states the current value, since pageItems runs each frame.
 --- @param label string
 --- @param key string # its Network.config key
+--- @param hint string?
 --- @return table
-local function switchRow(label, key)
+local function switchRow(label, key, hint)
     local function flip()
         Network.config[key] = not Network.config[key]
         Network.saveConfig()
@@ -383,6 +405,7 @@ local function switchRow(label, key)
         label = label .. "  [" .. value .. "]",
         name = label,
         value = value,
+        hint = hint,
         action = flip,
         change = function(_, isRepeat)
             if not isRepeat then
@@ -415,9 +438,9 @@ end
 --- cycle OFF -> 1 -> 2 -> 3 -> OFF, LEFT the other way; three is a full room, since
 --- we are the fourth. Off by default, and the label always states the current count.
 local function testPlayerToggle()
-    local count = math.floor(tonumber(Network.config.testPlayer) or 0)
+    local count = Network.testPlayers()
     local function cycle(dir)
-        local next_ = math.floor(tonumber(Network.config.testPlayer) or 0) + dir
+        local next_ = Network.testPlayers() + dir
         if next_ > Network.MAX_TEST_PLAYERS then
             next_ = 0
         elseif next_ < 0 then
@@ -561,15 +584,19 @@ local function pageItems()
             { label = "BACK", action = function() page = "friendtype"; cursor = 2 end },
         }
     elseif page == "settings" then
-        return {
+        local rows = {
             hideCodeToggle(),
-            testPlayerToggle(),
             syncSaveItem(),
             autoSendLogsToggle(),
             autoSyncToggle(),
             debugMessagesToggle(),
+            switchRow("AUTO RESYNC FLOOR", "autoFloorResync", "Restarts the floor if all opt in"),
             { label = "BACK", action = function() page = "root"; cursor = 5 end },
         }
+        if not IsRelease() then
+            table.insert(rows, 2, testPlayerToggle())
+        end
+        return rows
     elseif page == "connecting" then
         -- transient: waiting on the server; an error stays on this page (drawMenu)
         local waiting = Network.PHASE ~= nil and Network.phase == Network.PHASE.CONNECTING
@@ -743,6 +770,9 @@ local function drawMenu(ctx)
     ctx:draw_rect_filled(-1, 1, 1, -1, 0, COLOR_OVERLAY)
 
     local L, R, T, B = -0.46, 0.46, 0.66, -0.52
+    if page == "settings" then
+        B = B - 0.12 -- leave a full row for AUTO RESYNC FLOOR
+    end
     drawPanel(ctx, L, T, R, B)
 
     -- title banner
@@ -768,7 +798,7 @@ local function drawMenu(ctx)
     end
 
     -- menu rows: 0.12 apart, closer on a page with too many of them to clear the
-    -- footer (SETTINGS, at seven). The last bar ends above the footer line.
+    -- footer (SETTINGS, at eight). The last bar ends above the footer line.
     local y = stripB - (page == "root" and 0.115 or 0.15)
     local rowH = 0.12
     if #items > 1 then
@@ -805,8 +835,13 @@ local function drawMenu(ctx)
         drawCentered(ctx, 0, B + 0.055, 20, status, COLOR_TITLE)
     elseif page == "joined" then
         drawCentered(ctx, 0, B + 0.055, 20, "Joined! Starting the game...", COLOR_TITLE)
-    elseif Network.lastError ~= nil then
-        drawCentered(ctx, 0, B + 0.055, 20, "! " .. Network.lastError, COLOR_ERROR)
+    elseif items[cursor] and items[cursor].hint then
+        drawCentered(ctx, 0, B + 0.055, 20, items[cursor].hint, COLOR_TITLE)
+    elseif Network.lastError ~= nil or setupNote ~= nil then
+        -- what is wrong with somebody's mods takes a sentence or two: on down below the panel
+        for i, line in ipairs(wrapText(20, "! " .. tostring(Network.lastError or setupNote), R - L - 0.06)) do
+            drawCentered(ctx, 0, B + 0.055 - (i - 1) * textHeight(20) * 1.25, 20, line, COLOR_ERROR)
+        end
     end
 end
 
@@ -824,7 +859,20 @@ local function campView()
     local header = string.format("ROOM %s  %s   %d / %d READY", shownCode(Network.room),
         Network.isPublicRoom() and "[PUBLIC]" or "[PRIVATE]", ready, total)
     local hint
-    if Network.isPublicRoom() then
+    if Network.roomStarted and not Network.isInRun() then
+        -- a run is on without us: we come in at its next door (src/joins.lua), or with the next one
+        local ready, comes = false, false
+        for _, player in ipairs(Network.lobbyPlayers) do
+            ready = ready or player.slot == Network.slot and player.ready == true
+        end
+        for _, slot in ipairs(Network.roomJoins or {}) do
+            comes = comes or slot == Network.slot
+        end
+        hint = comes and "You come in at the run's next door"
+            or Network.roomJoins ~= nil and not ready and "Enter a DOOR to come into the run"
+            or (ready or not Network.isPublicRoom()) and "A run is on. You're in the next one"
+            or "Enter a DOOR to be in the next run"
+    elseif Network.isPublicRoom() then
         -- public: everyone readies at the door; it auto-starts when all are ready,
         -- but never with just one player — wait for someone else to matchmake in
         if total < 2 then
@@ -975,10 +1023,17 @@ end
 --- as the same framed cave-stone plaque as the lobby player list (drawCampStatus)
 --- and pinned to the same top-left corner, so it reads as part of the mod's UI.
 --- @param ctx GuiDrawContext
-local function drawWaitingPanel(ctx)
+--- @param ctx GuiDrawContext
+--- @param forServer boolean? # the party is waiting for the simulation server
+local function drawWaitingPanel(ctx, forServer)
     local L, R, T = -0.98, -0.44, 0.98
     local B = 0.82
     drawPanel(ctx, L, T, R, B)
+    if forServer then
+        ctx:draw_text(L + 0.03, T - 0.05, 22, "WAITING FOR THE SERVER", COLOR_TITLE)
+        ctx:draw_text(L + 0.03, T - 0.11, 17, "It is catching up with the run...", COLOR_DIM)
+        return
+    end
     ctx:draw_text(L + 0.03, T - 0.05, 22, "WAITING FOR PLAYERS", COLOR_TITLE)
     ctx:draw_text(L + 0.03, T - 0.11, 17, "Syncing with the other players...", COLOR_DIM)
 end
@@ -1013,8 +1068,9 @@ local FIRST_RUN = {
     {
         title = "Automatically Send Desync Errors",
         text = "Desyncs and Crashes are prone to happen. Do we have permission to"
-            .. " automatically send any errors into the community discord server. No"
-            .. " personal information is shared.",
+            .. " automatically send any errors into the community discord server. They"
+            .. " come with the names of the players in the room and the list of your"
+            .. " mods. IP addresses and the name of your Windows account are taken out.",
         setting = "autoSendLogs",
         buttons = { { label = "Yes", value = true }, { label = "No", value = false } },
     },
@@ -1033,12 +1089,13 @@ local FIRST_RUN = {
 --- Shown when the mods played online change: a box ticked or unticked in
 --- Playlunky's options, or the setup undone (setupUI). None of it takes effect
 --- until the game restarts, and a player who sees nothing change concludes it is
---- broken.
+--- broken. Also when the game has read another progress than the one it should have (saveShare).
 local RESTART = {
     {
         title = "Restart Required",
-        text = "Restart the game for this change to take effect. Playlunky only loads"
-            .. " mods when the game starts.",
+        -- (from there, because whose savegame.sav the next start has is settled in the main menu, src/saveShare.lua)
+        text = "Mods and what you have reached in them are only loaded when the game starts, so restart"
+            .. " it once. Go to the main menu first and close the game there.",
         buttons = { { label = "OK" } },
     },
 }
@@ -1064,26 +1121,6 @@ local popupDrawn = false     -- drawn on the last GUI frame; one that was not re
 local popupClosedMs = nil    -- when the last answer was given
 local popupLayout = nil      -- the measured layout, kept until the popup or screen changes
 local restartPending = false -- a RESTART notice is due
-
---- `text` broken into lines no wider than `width` at `size`. A word longer than
---- the whole width gets a line of its own rather than being cut.
---- @return string[]
-local function wrapText(size, text, width)
-    local lines, line = {}, ""
-    for word in text:gmatch("%S+") do
-        local candidate = line == "" and word or (line .. " " .. word)
-        if line ~= "" and textWidth(size, candidate) > width then
-            lines[#lines + 1] = line
-            line = word
-        else
-            line = candidate
-        end
-    end
-    if line ~= "" then
-        lines[#lines + 1] = line
-    end
-    return lines
-end
 
 --- Where everything in a popup goes, measured rather than assumed: the text is
 --- wrapped to the panel, and the panel is as tall as its content and centred. The
@@ -1164,7 +1201,7 @@ local function duePopups(screen)
     return nil
 end
 
---- The mods played online changed and need a restart (setupUI).
+--- The mods played online changed, or their progress, and the game needs a restart (setupUI, saveShare).
 function module.showRestartNotice()
     restartPending = true
 end
@@ -1277,6 +1314,8 @@ function module.open(source, unarmed)
     editing = nil
     openedMs = (unarmed ~= true) and get_ms() or nil
     releaseUntilMs = nil
+    setupNote = nil
+    pcall(function() setupNote = SetupUI.note() end)
     if MenuInput ~= nil then
         MenuInput.beginCapture()
     end
@@ -1351,7 +1390,7 @@ end
 --- What is on screen, as of the last GUI frame: the game's look draws these (see
 --- "the game's look" below), and the ImGui version only where it is not.
 local show = { menu = false, popup = false, camp = false, code = false, waiting = false,
-               status = false }
+               waitingServer = false, status = false }
 
 --- Is the game's look drawing `name` (src/vanillaUI.lua)? Then the ImGui version stays
 --- out of the way.
@@ -1369,6 +1408,7 @@ local function guiFrame(ctx)
     popupDrawn = false
     show.menu, show.popup, show.camp, show.code, show.waiting, show.status =
         false, false, false, false, false, false
+    show.waitingServer = false
     if Network.isInRun() then
         if screen == SCREEN.LEVEL or screen == SCREEN.TRANSITION then
             -- Held on a transition waiting for the other players to finish with
@@ -1376,11 +1416,17 @@ local function guiFrame(ctx)
             -- without this the screen simply ignores them for no stated reason.
             local holding = EventSync ~= nil and EventSync.transitionHolding ~= nil
                 and EventSync.transitionHolding()
-            if InputSync.isStalled() or holding then
+            -- ...and the party waiting for the simulation server, at the door or because
+            -- it fell far behind: say so, rather than blame the players
+            local forServer = (InputSync.isWaitingForServer ~= nil and InputSync.isWaitingForServer())
+                or (holding and EventSync.transitionWaitingOnServer ~= nil
+                    and EventSync.transitionWaitingOnServer())
+            show.waitingServer = forServer
+            if InputSync.isStalled() or holding or forServer then
                 -- stalled: the framed plaque replaces the status line
                 show.waiting = true
                 if not vanillaServing("waiting") then
-                    drawWaitingPanel(ctx)
+                    drawWaitingPanel(ctx, forServer)
                 end
             else
                 show.status = true
@@ -1566,8 +1612,12 @@ local function menuModel()
         m.middle = "Joined! Starting the game..."
     elseif Network.lastError ~= nil then
         m.middle, m.middleError = "! " .. tostring(Network.lastError), true
+    elseif items[cursor] and items[cursor].hint then
+        m.middle = items[cursor].hint
     elseif selectedChanges then
         m.middle = "LEFT / RIGHT  Change"
+    elseif setupNote ~= nil then
+        m.middle, m.middleError = "! " .. setupNote, true
     end
     local now = get_ms()
     shownSinceMs = shownSinceMs or now
@@ -1635,13 +1685,15 @@ end
 
 local WAITING_LINES = { { "WAITING FOR PLAYERS", "gold", 20 },
                         { "Syncing with the other players...", "dim", 15 } }
+local WAITING_SERVER_LINES = { { "WAITING FOR THE SERVER", "gold", 20 },
+                               { "It is catching up with the run...", "dim", 15 } }
 
 local function vanillaWaiting(ctx, _screen)
     if not show.waiting then
         return false
     end
-    VanillaUI.plaque(ctx, 24, 18, VanillaUI.plaqueWidth(ctx, WAITING_LINES, 360, 600),
-        WAITING_LINES)
+    local lines = show.waitingServer and WAITING_SERVER_LINES or WAITING_LINES
+    VanillaUI.plaque(ctx, 24, 18, VanillaUI.plaqueWidth(ctx, lines, 360, 600), lines)
     return true
 end
 

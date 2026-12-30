@@ -1,9 +1,9 @@
 --- Modded Online — desync logs to the Discord channel the room's server posts to,
 --- for players who switched that on.
 ---
---- The game has no HTTP of its own, only UDP to the Modded Online server, so the
---- server is the courier: it reassembles the log and posts it with its Discord bot
---- (server.py `on_logup`, DISCORD.md). A run counts as desynced when this machine
+--- The server is the courier: it reassembles the log and posts it with its Discord bot,
+--- whose token no player's game may have (server.py `on_logup`, DISCORD.md). A run
+--- counts as desynced when this machine
 --- saw a FLOOR DESYNC, a POSITION DESYNC or a resync warp, or another player in the
 --- room reported one -- the host never sees a FLOOR DESYNC, only the peers do, and
 --- the reason a pair of logs is worth anything is that it is a PAIR.
@@ -90,6 +90,35 @@ function module.base64(data)
         local v = (a << 16) | (b << 8)
         o = o + 1
         out[o] = B64CHARS[v >> 18] .. B64CHARS[(v >> 12) & 63] .. B64CHARS[(v >> 6) & 63] .. "="
+    end
+    return table.concat(out)
+end
+
+local B64VALUES = {}
+for i = 0, 63 do
+    B64VALUES[B64CHARS[i]:byte()] = i
+end
+
+--- ...and back. Anything else than whole base64 is an error.
+--- @param text string
+--- @return string
+function module.unbase64(text)
+    local out, o = {}, 0
+    local n = #text
+    if n % 4 ~= 0 then
+        error("not a whole number of base64 groups")
+    end
+    for i = 1, n, 4 do
+        local a, b, c, d = text:byte(i, i + 3)
+        local last = i + 3 == n
+        local pad = last and (c == 61 and d == 61 and 2 or d == 61 and 1) or 0
+        a, b, c, d = B64VALUES[a], B64VALUES[b], pad == 2 and 0 or B64VALUES[c], pad >= 1 and 0 or B64VALUES[d]
+        if a == nil or b == nil or c == nil or d == nil then
+            error("not base64")
+        end
+        local v = (a << 18) | (b << 12) | (c << 6) | d
+        o = o + 1
+        out[o] = string.char(v >> 16, (v >> 8) & 255, v & 255):sub(1, 3 - pad)
     end
     return table.concat(out)
 end

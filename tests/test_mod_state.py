@@ -326,9 +326,9 @@ def _body(start: str) -> str:
 
 
 def test_every_run_is_judged_afresh_and_a_resync_is_not_a_new_run():
-    begin = _body("function module.beginSession(slots, delay)")
+    begin = _body("function module.beginSession(slots, delay, order)")
     assert "\n    modStateJudged = false\n" in begin and "\n    modStateWarned = false\n" in begin
-    rebase = _body("function module.rebase(newSeq)")
+    rebase = _body("function module.rebase(newSeq, played)")
     assert "modState" not in rebase
 
 
@@ -336,3 +336,13 @@ def test_the_room_hears_it_through_the_event():
     assert 'Network.onEvent("modstate", onModState)' in INPUT_SYNC
     probe = _body("function module.checkWaterProbe(s)")
     assert "module.judgeModState(s, judged)" in probe
+
+
+def test_bsku_different_entities_and_callbacks_suggest_an_instant_restart():
+    host, peer = machine(1), machine(2)
+    peer.execute("floorMismatchSeq = 1")
+    compare(peer, play_until(peer, 12), play_until(host, 0))
+    deliver(peer, host)
+    assert toasts(peer) == toasts(host)
+    assert "Instant Restart" in toasts(peer)[0]
+    assert all(e.kind != "restart_vote" for e in peer.eval("sent").values())

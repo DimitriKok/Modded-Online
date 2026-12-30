@@ -47,6 +47,7 @@ and the game dies during startup, so --link refuses to create that state and
 from __future__ import annotations
 
 import fnmatch
+import itertools
 import pathlib
 import re
 import shutil
@@ -63,6 +64,18 @@ SOURCE_PACK = "fyi.spelunky-25-2"
 
 # The disposable assets pack. Read from packSetup.lua rather than restated, for
 # the reason setup_artifacts() exists: two lists of the same thing drift.
+
+def save_files() -> list[str]:
+    """The files with a mod's progress, as src/saveShare.lua has them."""
+    share = HERE / "src" / "saveShare.lua"
+    match = re.search(r"local FILES = {([^}]*)}", share.read_text(encoding="utf-8")) if share.exists() else None
+    names = re.findall(r'"([^"]+)"', match.group(1)) if match else []
+    if not names:
+        raise SystemExit(
+            "could not read FILES out of src/saveShare.lua -- refusing to package "
+            "rather than ship this machine's save data to another")
+    return names
+
 
 def setup_artifacts() -> tuple[set[str], set[str], list[str]]:
     """(dirs, files, glob patterns) that src/packSetup.lua puts into this pack.
@@ -85,35 +98,43 @@ def setup_artifacts() -> tuple[set[str], set[str], list[str]]:
         match = re.search(r'local %s = "([^"]+)"' % name, source)
         return [match.group(1)] if match else []
 
-    dirs = set(lua_list("LINK_DIRS"))
-    files = set(lua_list("COPY_FILES")) | set(lua_string("INFO_FILE"))
+    dirs = set(lua_list("LINK_DIRS")) | set(lua_string("PICTURES_DIR"))
+    files = set(lua_list("COPY_FILES")) | set(lua_string("INFO_FILE")) | set(lua_string("BROUGHT_FILE"))
     globs = lua_string("COPY_GLOB")
 
     # ...and the save files, which packSetup deliberately does NOT carry in
-    # COPY_FILES (they are progression, seeded once rather than copied on every
-    # apply) but which are just as much this machine's business as the rest. They
-    # live in src/saveShare.lua, read from there for the same reason as above:
-    # restating them here is how the two lists drift, and the drift ships one
-    # player's save to another.
-    share_path = HERE / "src" / "saveShare.lua"
-    share = share_path.read_text(encoding="utf-8") if share_path.exists() else ""
-    match = re.search(r"local FILES = {([^}]*)}", share)
-    save_files = re.findall(r'"([^"]+)"', match.group(1)) if match else []
-    if not save_files:
-        raise SystemExit(
-            "could not read FILES out of src/saveShare.lua -- refusing to package "
-            "rather than ship this machine's save data to another")
-    for name in save_files:
+    # COPY_FILES (they are progression) but which are just as much this machine's
+    # business as the rest. They live in src/saveShare.lua, read from there for the
+    # same reason as above: restating them here is how the two lists drift, and the
+    # drift ships one player's save to another. Whatever is kept of them is named
+    # after them (`save.dat.<mod>.mo_kept` and others).
+    for name in save_files():
         files.add(name)
-        files.add(name + ".mo_mine")   # a peer's own save, parked while borrowing
-    fields = re.search(r'local FIELDS_FILE = "([^"]+)"', share)
-    if fields:
-        files.add(fields.group(1))     # ...and their parked savegame values
+        globs.append(name + ".*")
     if not dirs or not files:
         raise SystemExit(
             "could not read the setup artifacts out of src/packSetup.lua -- refusing "
             "to package rather than ship one machine's mod setup to another")
     return dirs, files, globs
+
+
+def personal():
+    """A function that says of a file's name whether it is one machine's own, so that no zip may have it."""
+    _, files, globs = setup_artifacts()
+    files |= {
+        ".mo_source",            # which mod a mirrored folder was built from
+        "config.json", "modded_online_settings.json",  # player name and server address are personal
+        "desync_log.txt", "desync_log.prev.txt", "crash_frame.txt", "crash_notes.txt",
+        "load_order.backup.txt",  # that machine's own load order, not theirs
+        "discord_config.json",   # the bot's password
+        "savegame.bak",          # the game's own copy of a savegame.sav
+    }
+    # Every file that begins with mo_ is one machine's own: its switches, what it wrote down, and
+    # who it is to the relay (mo_player_id.txt). Nothing in the repository is named like that.
+    globs = [*globs, "mo_*", "*.mo_*", "*.log", "relay_log.txt*"]
+    return lambda name: name in files or any(fnmatch.fnmatch(name, g) for g in globs)
+
+
 # directories are junctioned; single files have to be copied, and a copy goes stale
 LINK_DIRS = ("Data", "res", "soundbank")
 COPY_FILES = ("shaders_mod.hlsl",)
@@ -330,9 +351,25 @@ def clean() -> int:
             shutil.rmtree(target)   # hard links: these names, not the mod's
             removed.append(f"{name}/")
 
+    # What a player has reached in the mods is not part of the setup. It waits under the mod's name, as it does
+    # when a tick goes (src/saveShare.lua). After a session of an older version that ended on a room host's save the
+    # next start sorts it out.
+    progress = tuple(save_files())
+    for name in progress:
+        place, mark = HERE / name, HERE / (name + ".mo_of")
+        if place.exists() and not (HERE / (name + ".mo_mine")).exists() and not (HERE / (name + ".mo_absent")).exists():
+            mod = mark.read_text(encoding="utf-8").strip() if mark.exists() else ""
+            kept = HERE / f"{name}.{mod or 'unknown'}.mo_kept"
+            if kept.exists():   # (the game was killed as it moved them)
+                free = (kept.with_suffix(f".mo_older{n}") for n in itertools.count(6))
+                kept.replace(next(path for path in free if not path.exists()))
+            place.replace(kept)
+            mark.unlink(missing_ok=True)
+            removed.append(f"{name} (kept as {kept.name})")
+
     files = set(artifact_files) | {"mo_assets_from.txt", "mo_host.on"}
     for path in sorted(HERE.iterdir()):
-        if not path.is_file():
+        if not path.is_file() or path.name.startswith(progress):
             continue
         if path.name in files or any(fnmatch.fnmatch(path.name, g)
                                      for g in artifact_globs):
@@ -395,30 +432,8 @@ def package() -> int:
     """
     import zipfile
 
-    artifact_dirs, artifact_files, artifact_globs = setup_artifacts()
-    skip_dirs = artifact_dirs | {"__pycache__", ".pytest_cache", ".vs", ".claude"}
-    skip_files = artifact_files | {
-        "mo_host.on",            # the in-game picker writes it, per machine
-        "mo_setup_undo.txt",     # which load_order lines WE commented, per machine
-        "mo_fatal_calls.txt",    # engine calls that crash THAT machine, per machine
-        "mo_notextures.on",      # that machine's escape hatch, per machine
-        "mo_profile.off",        # a diagnostic someone switched OFF, per machine
-        "mo_menuprobe.on",       # the menu probe, armed for one machine's capture
-        "mo_menuprobe.on.txt",   # ...as Windows Explorer names it
-        "mo_menuprobe.txt",      # ...and what it wrote there
-        "mo_nomenuhook.on",      # that machine's main menu escape hatch
-        "mo_nomenuhook.on.txt",
-        "mo_novanillaui.on",     # that machine's switch back to the GUI look
-        "mo_novanillaui.on.txt",
-        "mo_vanillaui.txt",      # its first-draw breadcrumb
-        "mo_patched_textures.txt",  # vanilla atlases WE made Playlunky rewrite
-        ".mo_source",            # which mod a mirrored folder was built from
-        "mo_assets_from.txt",    # which mod the copied files came from
-        "config.json",           # player name and server address are personal
-        "desync_log.txt", "desync_log.prev.txt", "crash_frame.txt",
-        "load_order.backup.txt",  # that machine's own load order, not theirs
-        "save.dat",
-    }
+    skip_dirs = setup_artifacts()[0] | {"__pycache__", ".pytest_cache", ".vs", ".claude"}
+    ours = personal()
     out = GAME_ROOT / (HERE.name + ".zip")
     count = 0
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
@@ -426,11 +441,7 @@ def package() -> int:
             rel = path.relative_to(HERE)
             if any(part in skip_dirs for part in rel.parts):
                 continue
-            if path.is_file() and path.name not in skip_files:
-                if path.suffix in (".log",):
-                    continue
-                if any(fnmatch.fnmatch(path.name, g) for g in artifact_globs):
-                    continue
+            if path.is_file() and not ours(path.name):
                 z.write(path, pathlib.Path(HERE.name) / rel)
                 count += 1
     print(f"{out}")

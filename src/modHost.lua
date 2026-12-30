@@ -17,22 +17,40 @@
 --- @field ok boolean               # did the mod's main chunk run to completion
 --- @field err string?              # first error, with the mod's own file and line
 --- @field modules string[]         # module paths, in the order they were imported
---- @field callbacks table[]        # { api, event } for every registration attempted
+--- @field callbacks table[]        # { api, event } for every registration attempted while it was loaded
+--- @field loaded boolean           # its main chunk is through: what it registers from now on is only counted
 --- @field missing string[]         # globals read that neither we nor the engine had
 --- @field files integer            # chunks compiled
 --- @field refused integer          # teardown calls for callbacks the mod did not own
 
 local module = {}
 
---- ON.LOAD's id, for spotting the hosted mod's save-loading callback as it
---- registers. Read once through a pcall: `ON` is the engine's, and a build
+--- ON.LOAD's and ON.SAVE's ids, for spotting the hosted mod's callbacks for its save
+--- data as they register. Read once through a pcall: `ON` is the engine's, and a build
 --- without it must not take the boot down here.
-local ON_LOAD = nil
-pcall(function() ON_LOAD = ON.LOAD end)
+local ON_LOAD, ON_SAVE = nil, nil
+pcall(function() ON_LOAD, ON_SAVE = ON.LOAD, ON.SAVE end)
+--- ...and ON.USER_DATA's: a hosted callback for it does not run for a load putting an
+--- entity's user_data back (notForARestoredUserData).
+local ON_USER_DATA = nil
+pcall(function() ON_USER_DATA = ON.USER_DATA end)
+--- ...and those of the screens before the main menu, which are over as we start (see "the start of the game that a hosted mod
+--- has missed"). The number of an event is that of its screen.
+local ON_LOGO, EARLY = nil, {}
+pcall(function()
+    ON_LOGO = rawget(ON, "LOGO")
+    for _, name in ipairs({ "INTRO", "PROLOGUE", "TITLE" }) do
+        EARLY[#EARLY + 1] = { name = "ON." .. name, event = rawget(ON, name) }
+    end
+end)
 
 --- Every ON.LOAD handler a hosted mod registered, in registration order.
---- @type function[]
+--- @type table[] # { mod = the pack, fn = the handler }
 module.loadHandlers = {}
+
+--- ...and every ON.SAVE handler (see saveNow).
+--- @type table[]
+module.saveHandlers = {}
 
 --- The sandbox each hosted pack is running in, by pack folder name.
 ---
@@ -60,21 +78,13 @@ module.controls = {}
 --- @type { chapter: integer, page: integer }?
 module.pendingJournalOpen = nil
 
---- The journal page WINDOW in force, or nil.
+--- The window onto a mod's own list of journal pages that is in force, or nil (see "a mod's own pages in the journal").
 ---
---- The engine builds the story chapter with 8 pages, and growing that list past what
---- the engine built is a native crash when hosted -- measured: 8 pages never crashes,
---- 12 and 20 always do, on the camp's path and the tutorial's alike. hdmod's tutorial
---- needs story pages 9-12, 13-16 and 17-20, so instead of growing the list to reach
---- them, the engine is handed 8 pages that ARE those story entries (ids 600 + offset
---- + 1 .. 600 + offset + 8), and the journal is pointed at the right one of them.
----
---- `offset` converts between the two numberings: the engine's page index is the full
---- story page minus `offset`. hdmod reads `journal_ui.flipping_to_page` in full story
---- numbering for its story lock, so the sandbox's `game_manager` adds it back on the
---- way out. `token` is the pendingJournalOpen table that caused it, so a show_journal
---- call only ever corrects the page for a window its OWN chapter load made.
---- @type { chapter: integer, offset: integer, token: table }?
+--- `list` is the mod's, `last` how many pages it has and `offset` how many of them come before the window, both even. The game has
+--- got `size` pages: its page is the mod's less `offset`. `maker` is the callback that the list is from. `moves`: these are pages that
+--- can get other numbers. `page` is the mod's page that is to be shown as soon as the journal stands still, `entry`
+--- what the journal's popup said before we changed it (`told`). `seen`: it has been open. `failed`: a fault of ours, said once.
+--- @type { chapter: integer, list: number[], last: integer, offset: integer, size: integer, maker: function, moves: boolean, page: integer?, entry: integer?, told: integer?, seen: boolean?, failed: boolean? }?
 module.journalWindow = nil
 
 --- @param packDir string
@@ -338,21 +348,559 @@ local function flagPresent(name)
     return there
 end
 
+-- ----------------------------------------------------------- a mod's own pages in the journal
+--
+-- A mod can put pages of its own into a chapter of the journal: what its callback of ON.POST_LOAD_JOURNAL_CHAPTER returns
+-- takes the place of the numbers of the pages that the game has built. In the real game every list of a hosted mod that was
+-- longer than the game's own closed it at once, and none that was not (HANDOFF.md, section 2). Why is not proven. (Overlunky puts
+-- the pages into a list of the game's. When that is full it has to move, and Overlunky frees its old place in the heap of the level's
+-- state. The game may have it in another one.) So the game never gets more pages than it has built, whatever a mod returns.
+--
+-- It gets a WINDOW onto the mod's list instead: as many pages as it had, with those among them that are being opened. The
+-- mod goes on counting in its own numbers, because its `show_journal` and its `game_manager` take off and add what comes
+-- before the window. That is always an even number of pages, or left ones would be drawn on the right.
+--
+-- When the reader comes to an end of the window and there is more of the list, the window goes there: the pages that the
+-- game has get other numbers, and none is added. Only those that Overlunky has made for the mod can have another number. A
+-- list with some of the game's own pages in it keeps the window that it was opened with.
+--
+-- That the game takes another number for the page right after `show_journal` has been seen. That it does while the journal stands
+-- still, and takes other numbers on its pages then, nobody has seen yet. So a window begins where it need not move: a mod that opens
+-- its pages in turn, and holds the reader within them, never gets that far.
+local journal = {
+    CLOSED = 0, OPENING = 1, STILL = 2, LEAVING = 5, -- JOURNALUI_STATE
+    LINES_MAX = 40,
+    lines = 0,
+    built = 0, -- how many pages the game built for the chapter that it has loaded last
+    theirs = nil, -- if a hosted mod has opened the journal that is open: its state when somebody last looked
+}
+
+--- @return any # the game's own, not a mod's view of it
+function journal.manager()
+    local gm = rawget(_G, "game_manager")
+    if gm == nil then
+        gm = _G["game_manager"] -- (Playlunky can have it behind an __index)
+    end
+    return gm
+end
+
+--- What the test switch says, in small letters, or nil if it is not there. `restore` gives the game its own pages back, to
+--- compare with. Whatever else is in it changes nothing.
+--- @return string?
+function journal.switch()
+    local word = nil
+    pcall(function()
+        local h = io.open(PackPath("mo_nojournalpages.on"), "r")
+        if h ~= nil then
+            word = (h:read("*a") or ""):gsub("%s+", ""):lower()
+            h:close()
+        end
+    end)
+    return word
+end
+
+--- Into the log. A build for testing writes it into mo_journal.txt too, at once: what the log keeps until a run begins is
+--- gone if the game closes now.
+--- @param fmt string
+function journal.say(fmt, ...)
+    local line = string.format(fmt, ...)
+    pcall(function() -- (what is only said must never take the pages away)
+        if journal.lines < journal.LINES_MAX then
+            journal.lines = journal.lines + 1
+            DesyncLog.earlyEvent("%s", line)
+        end
+    end)
+    pcall(function()
+        if not IsRelease() or journal.switch() ~= nil then
+            journalNote("%s", line)
+        end
+    end)
+end
+
+--- @param v any
+--- @return integer?
+function journal.whole(v)
+    local n = tonumber(v)
+    return n ~= nil and math.tointeger(math.floor(n)) or nil
+end
+
+--- The numbers in a table as Overlunky reads what a mod returns: nothing but those, in the order of `next`.
+--- @param list table
+--- @return number[]
+function journal.numbers(list)
+    local out = {}
+    for _, v in next, list do
+        if type(v) == "number" then
+            out[#out + 1] = v
+        end
+    end
+    return out
+end
+
+--- Has Overlunky made every page of this list, and can each have any other number of it? The pages with the game's own
+--- numbers are the game's, with their texts and pictures on them.
+--- @param list number[]
+--- @param own number[]
+--- @return boolean
+function journal.allMade(list, own)
+    local theirs = {}
+    for _, number in ipairs(own) do
+        theirs[number] = true
+    end
+    for _, number in ipairs(list) do
+        local whole = math.tointeger(number)
+        if whole == nil or whole < 0 or whole > 0xFFFFFFFF or theirs[number] then
+            return false
+        end
+    end
+    return true
+end
+
+--- The number of an empty page. The game draws nothing on one of its story pages above 9, and mods are told to take numbers
+--- above 99 for theirs.
+--- @param list number[]
+--- @param own number[]
+--- @return integer
+function journal.blank(list, own)
+    local taken = {}
+    for _, numbers in ipairs({ list, own }) do
+        for _, number in ipairs(numbers) do
+            taken[number] = true
+        end
+    end
+    local blank = 99
+    while taken[blank] and blank > 10 do
+        blank = blank - 1
+    end
+    return blank
+end
+
+--- The window is over.
+function journal.over()
+    local w = module.journalWindow
+    module.journalWindow = nil
+    if w ~= nil then
+        journal.popupAsBefore(w)
+    end
+end
+
+--- The page of the mod's list that is being opened with this chapter, if anybody has said one.
+--- @param chapter integer
+--- @param size integer # how many pages the game is going to have
+--- @return integer? page
+--- @return boolean byButton # the journal button opens it, on the page that its popup says (force_journal)
+function journal.opening(chapter, size)
+    local opening = module.pendingJournalOpen
+    if opening ~= nil then
+        -- show_journal writes the page down for these chapters only. The others open at their beginning
+        local said = journal.whole(opening.chapter) == chapter and chapter > 2 and chapter < 10 and journal.whole(opening.page) or 0
+        return said > 0 and said or nil, false
+    end
+    local page = nil
+    pcall(function()
+        local gm = journal.manager()
+        local popup = gm.save_related.journal_popup_ui
+        if gm.journal_ui.state == journal.OPENING and popup.chapter_to_show == chapter
+            and popup.entry_to_show > size then
+            page = popup.entry_to_show
+        end
+    end)
+    return page, page ~= nil
+end
+
+--- The journal button opens the page that the popup says. By the look of its code the game reads that after the chapter has
+--- loaded, so the popup says the game's number until then. If the game has written it down already, it is put right at once.
+--- @param w table
+--- @param page integer # of the mod's list
+function journal.popupToGame(w, page)
+    pcall(function()
+        local gm = journal.manager()
+        local popup, ui = gm.save_related.journal_popup_ui, gm.journal_ui
+        local entry = popup.entry_to_show
+        w.entry, w.told = entry, page - w.offset
+        popup.entry_to_show = w.told
+        if ui.current_page == entry then
+            ui.current_page, ui.flipping_to_page = w.told, w.told
+        end
+    end)
+end
+
+--- What the popup said before is there again, for the next time that the button is pressed.
+--- @param w table
+function journal.popupAsBefore(w)
+    local entry = w.entry
+    if entry == nil then
+        return
+    end
+    w.entry = nil
+    pcall(function()
+        local popup = journal.manager().save_related.journal_popup_ui
+        if popup.entry_to_show == w.told then
+            popup.entry_to_show = entry
+        end
+    end)
+end
+
+--- "Use even page numbers only", says Overlunky of show_journal. The game goes on by two from wherever it is, so from an odd page it would
+--- come to one that is not there, behind the last pair. An odd page counts as the next one, unless the window moves and has
+--- room for a pair on each side of it.
+--- @param w table
+--- @param page integer
+--- @return integer
+function journal.even(w, page)
+    if page % 2 == 1 and (not w.moves or w.size < 8) then
+        return page + 1
+    end
+    return page
+end
+
+--- Where the window begins for somebody who goes on from this page: as near to the end of the list as can be, with one pair
+--- of pages before it if there is room for three. So it need not move again soon, or not at all.
+--- @param page integer
+--- @param last integer # how many pages the list has
+--- @param room integer # and how many the game
+--- @return integer # even, as those two are
+function journal.offsetFor(page, last, room)
+    local at = page % 2 == 1 and 5 or room >= 6 and 4 or 2
+    return math.max(math.min(last - room, page - at), 0)
+end
+
+--- The number that a page of the mod's list has in the game. If the window has not got that page, it is gone to as soon as
+--- the journal stands still (`w.page`), and until then it is the nearest one that is there. Never one that the game has not
+--- got: it looks that up without asking, and closes.
+--- @param w table
+--- @param page integer
+--- @return integer
+function journal.toGame(w, page)
+    w.page = nil
+    page = journal.even(w, page)
+    if page < 2 then
+        return page -- the journal's own first pair
+    end
+    page = math.min(page, w.last)
+    local at, room = page - w.offset, w.size + w.size % 2
+    if at < 2 or at > room then
+        w.page = w.moves and page or nil
+        at = math.max(2, math.min(at, room))
+    end
+    return at
+end
+
+--- And the other way round, for what the mod reads.
+--- @param w table
+--- @param at integer
+--- @return integer
+function journal.toMod(w, at)
+    return w.page or (at < 2 and at or at + w.offset)
+end
+
+--- The window that the journal shows now, if it does.
+--- @param ui any
+--- @return table?
+function journal.shown(ui)
+    local w = module.journalWindow
+    if w ~= nil and ui.state ~= journal.CLOSED and ui.chapter_shown == w.chapter then
+        return w
+    end
+    return nil
+end
+
+--- The window to another place in the list, with this page shown. Nothing is written unless all is as we have left it.
+--- @param w table
+--- @param ui any
+--- @param offset integer
+--- @param page integer
+function journal.move(w, ui, offset, page)
+    w.page = nil
+    local pages = ui.pages
+    local before = #pages - w.size -- the journal's own first pair may be in there as well
+    local same = before == 0 or before == 2
+    for i = 1, w.size do
+        same = same and pages[before + i].page_number == w.list[w.offset + i]
+    end
+    if not same then
+        w.moves = false
+        journal.say("journal chapter %d: the %d pages in the journal are not the %d that it got. They stay as they are",
+            w.chapter, #pages, w.size)
+        return
+    end
+    for i = 1, w.size do
+        pages[before + i].page_number = w.list[offset + i]
+    end
+    w.offset = offset
+    ui.current_page = page - offset
+    ui.flipping_to_page = page - offset
+    journal.say("journal chapter %d: it has %d to %d of the mod's pages now, at page %d, which is %d for the game (%d pages in its list)",
+        w.chapter, offset + 1, offset + w.size, page, page - offset, #pages)
+end
+
+--- While the journal stands still: to the page that was asked for if the window has not got it, and on with the window if
+--- the reader has come to one of its ends.
+--- @param ui any
+function journal.follow(ui)
+    local w = journal.shown(ui)
+    if w == nil then
+        return
+    end
+    local at, to, room = ui.current_page, ui.flipping_to_page, w.size + w.size % 2
+    if at > room or to > room then
+        -- a page of the mod's list, from somebody who knows nothing of the window
+        at = journal.toGame(w, math.max(at, to))
+        to = at
+        ui.current_page, ui.flipping_to_page = at, at
+    end
+    if ui.state ~= journal.STILL then
+        return
+    end
+    if not w.seen then
+        w.seen = true -- (a game that closes over a list of pages does so before this)
+        journal.say("journal chapter %d: it is open, at page %d of the mod's (%d and %d for the game)", w.chapter,
+            journal.toMod(w, at), at, to)
+    end
+    if w.page == nil and (at ~= to or at < 2) then
+        return
+    end
+    local page = journal.even(w, w.page or at + w.offset)
+    if w.page == nil and page ~= at + w.offset then -- an odd one that the game had from somebody else
+        at = page - w.offset
+        ui.current_page, ui.flipping_to_page = at, at
+    end
+    if not w.moves then
+        return
+    end
+    local offset = w.offset
+    if w.page ~= nil or at + at % 2 + 2 > room then
+        offset = journal.offsetFor(page, w.last, room)
+    elseif at < 4 and room >= 6 then -- (back is to `at - 2`, and the journal's own first pair is below 2)
+        offset = math.max(page + page % 2 - room + 2, 0) -- a pair behind this one, and room to go back
+    end
+    if offset ~= w.offset or w.page ~= nil then
+        journal.move(w, ui, offset, page)
+    end
+end
+
+--- Once in every picture while there is a window.
+--- @param w table
+function journal.tick(w)
+    local ui = JournalUI()
+    journal.popupAsBefore(w)
+    if ui.state == journal.CLOSED then
+        journal.over()
+    else
+        journal.follow(ui)
+    end
+end
+
+--- What the game gets for the list that a mod has returned for a chapter, and the window that goes with it.
+--- @param who string # the mod, for the log
+--- @param chapter integer
+--- @param own number[] # the numbers of the pages that the game has built
+--- @param list table # what the mod has returned
+--- @param maker function # the callback that has
+--- @return table
+function journal.fit(who, chapter, own, list, maker)
+    journal.over() -- the list that is returned last stands, an empty one as well
+    local all = journal.numbers(list)
+    local many, have = #all, math.min(#own, journal.built)
+    local fits, restore = many <= have, many > 0 and journal.switch() == "restore"
+    local last, size, moves = many, many, false
+    if many == 0 or restore and fits then
+        last, size = have, have -- the game's own pages
+    elseif not fits then
+        size = (restore or have < 2) and have or have - have % 2 -- the game draws two at a time
+        moves = not restore and journal.allMade(all, own)
+        if many % 2 == 1 then
+            all[many + 1] = journal.blank(all, own)
+        end
+    end
+    local w = { chapter = chapter, maker = maker, list = all, last = last + last % 2, offset = 0, size = size, moves = moves }
+    local page, byButton = journal.opening(chapter, size)
+    if not fits or page ~= nil and page > w.last then
+        if page ~= nil then
+            local room = size + size % 2
+            page = math.min(journal.even(w, page), w.last)
+            w.offset = restore and page <= room and 0 or journal.offsetFor(page, w.last, room)
+        end
+        module.journalWindow = size > 0 and w or nil
+        journal.say("journal chapter %d: %s has %d pages for it, and the game has built %d. It gets %s of them%s%s", chapter, who, many, have,
+            size > 0 and string.format("%d to %d", w.offset + 1, w.offset + size) or "none",
+            size > 0 and page ~= nil and string.format(", opened at page %d, which is %d for the game", page, page - w.offset) or "",
+            restore and " (with its own numbers: restore)" or "")
+        if size > 0 and byButton then
+            journal.popupToGame(w, page)
+        end
+    end
+    if restore then
+        return table.move(own, 1, size, 1, {})
+    elseif fits then
+        return list
+    end
+    return table.move(all, w.offset + 1, w.offset + size, 1, {})
+end
+
+--- A mod's callback for the pages of a chapter, as the engine gets it.
+--- @param fn any # called with the chapter and the numbers of the game's own pages
+--- @param who string
+--- @return function
+function journal.fitted(fn, who)
+    return function(chapter, pages, ...)
+        local own = type(pages) == "table" and table.move(pages, 1, #pages, 1, {}) or {} -- before the mod can change it
+        journal.built = #own
+        local w = module.journalWindow
+        if w ~= nil and w.maker == fn and w.chapter == chapter then
+            journal.over() -- from the last time that this chapter was opened
+        end
+        local list = fn(chapter, pages, ...)
+        if type(list) ~= "table" then
+            return nil
+        end
+        local ok, out = pcall(journal.fit, who, chapter, own, list, fn)
+        if ok then
+            return out
+        end
+        -- a fault of ours: the game keeps its own pages, and no page is opened that it has not got
+        journal.over()
+        module.journalWindow = { chapter = chapter, maker = fn, offset = 0, moves = false, list = own, size = #own, last = #own + #own % 2 }
+        pcall(journal.say, "journal chapter %s: the game keeps its own pages, because of %s", tostring(chapter), tostring(out))
+        return {}
+    end
+end
+
+--- Is this the event of a chapter's pages?
+--- @param event any
+--- @return boolean
+function journal.isPages(event)
+    local on = rawget(_G, "ON")
+    return event ~= nil and on ~= nil and event == on.POST_LOAD_JOURNAL_CHAPTER
+end
+
+--- The real show_journal is through. It has written the page down as the mod said it, without looking how many there are, and
+--- the game reads it in the next picture.
+--- @param chapter any
+--- @param page any
+function journal.opened(chapter, page)
+    local ok, err = pcall(function()
+        local ui = module.journalWindow ~= nil and JournalUI() or nil
+        local w = ui ~= nil and journal.shown(ui) or nil
+        page = journal.whole(page)
+        if w ~= nil and page ~= nil and page > 0 and journal.whole(chapter) == w.chapter and ui.current_page == page then
+            local at = journal.toGame(w, page)
+            ui.current_page, ui.flipping_to_page = at, at
+            journal.follow(ui)
+        end
+    end)
+    if not ok then
+        pcall(journal.say, "journal chapter %s: page %s could not be opened, because of %s", tostring(chapter), tostring(page), tostring(err))
+    end
+end
+
+--- A hosted mod's `game_manager`: the game's own in everything but the two page numbers of a journal that shows a window.
+--- @return table
+function journal.managerForMod()
+    local PAGE_FIELDS = { current_page = true, flipping_to_page = true }
+    local view = setmetatable({}, {
+        __index = function(_, key)
+            local ui = journal.manager().journal_ui
+            local value = ui[key]
+            if PAGE_FIELDS[key] and module.journalWindow ~= nil then
+                local w = journal.shown(ui)
+                if w ~= nil then
+                    return journal.toMod(w, value)
+                end
+            end
+            return value
+        end,
+        __newindex = function(_, key, value)
+            local ui = journal.manager().journal_ui
+            if PAGE_FIELDS[key] and module.journalWindow ~= nil then
+                local w, page = journal.shown(ui), journal.whole(value)
+                if w ~= nil and page ~= nil then
+                    ui[key] = journal.toGame(w, page)
+                    if w.page ~= nil then
+                        pcall(journal.follow, ui)
+                    end
+                    return
+                end
+            end
+            ui[key] = value
+        end,
+    })
+    return setmetatable({}, {
+        __index = function(_, key)
+            local value = journal.manager()[key]
+            if key == "journal_ui" and value ~= nil then
+                return view
+            end
+            return value
+        end,
+        __newindex = function(_, key, value)
+            journal.manager()[key] = value
+        end,
+    })
+end
+
+--- @return integer? # nil where nobody can read it
+function journal.state()
+    local ok, state = pcall(function() return JournalUI().state end)
+    return ok and state or nil
+end
+
+--- A hosted mod's show_journal or toggle_journal is through. The journal is that mod's if it was closed before, and if the mod has
+--- shown a chapter in it: in the game of another player it was closed.
+--- @param before integer? # its state before the call
+--- @param chapter any # nil for toggle_journal
+function journal.openedByMod(before, chapter)
+    local now = journal.state()
+    if now ~= nil and now ~= journal.CLOSED and now ~= journal.LEAVING
+        and (before == journal.CLOSED or before == journal.LEAVING or journal.whole(chapter) == JournalUI().chapter_shown) then
+        journal.theirs = now
+    else
+        module.modsJournal() -- (it may have closed the journal)
+    end
+end
+
+--- Is the journal open, and has a hosted mod opened it, with its show_journal or its toggle_journal? One that the player has opened with
+--- the button is none of a mod's. (For inputSync: a mod that holds the game with a book of its own open holds it for this reader alone.)
+--- @return boolean
+function module.modsJournal()
+    local before = journal.theirs
+    if before == nil then
+        return false
+    end
+    local now = journal.state()
+    if now == nil or now == journal.CLOSED or before == journal.LEAVING and now ~= journal.LEAVING then
+        journal.theirs = nil -- it was closed. Whoever has opened it again is no mod
+        return false
+    end
+    journal.theirs = now
+    return true
+end
+
+pcall(function()
+    if ON ~= nil and ON.GUIFRAME ~= nil then
+        set_callback(function()
+            if journal.theirs ~= nil then
+                module.modsJournal() -- nobody else may be looking as it is closed
+            end
+            local w = module.journalWindow
+            if w == nil then
+                return
+            end
+            local ok, err = pcall(journal.tick, w)
+            if not ok and not w.failed then
+                w.failed, w.moves, w.page = true, false, nil
+                pcall(journal.say, "journal chapter %d: the pages stay as they are, because of %s", w.chapter, tostring(err))
+            end
+        end, ON.GUIFRAME)
+    end
+end)
+
 function module.installJournalProbe()
-    -- ARMED BY ANY OF THREE, not by the tracer alone.
+    -- ARMED BY ANY OF THREE, not by the tracer alone: that one writes a file every frame, and what is measured here is
+    -- wanted without it.
     --
-    -- This used to require mo_trace.on, and the page OVERRIDE lives inside the
-    -- callback it gates -- so `mo_nojournalpages.on` on its own installed nothing
-    -- and the documented crash workaround silently did nothing. The one flag a
-    -- player is told to create to stop the crash was inert without a second,
-    -- undocumented flag that writes a file every frame.
-    --
-    -- mo_journalprobe.on is the cheap half on its own: it logs what the engine
-    -- offered and what the mod returned, and overrides nothing. That is the
-    -- measurement HANDOFF.md calls the missing one ("does the engine offer 8 pages
-    -- standalone too?"), and needing the per-frame tracer to take it is why nobody
-    -- has. This callback runs when a journal CHAPTER loads -- not per frame -- so
-    -- it costs nothing to leave armed.
+    -- It says what the engine offered for a chapter and what is drawn after that, and it changes nothing. This callback
+    -- runs when a journal CHAPTER loads -- not per frame -- so it costs nothing to leave armed.
     local tracing, override, probe = false, false, false
     pcall(function()
         tracing = DesyncLog ~= nil and DesyncLog.tracing ~= nil and DesyncLog.tracing()
@@ -420,178 +968,14 @@ function module.installJournalProbe()
                 -- FAILED and not what it failed on -- a diagnostic that cannot be
                 -- debugged. Report the error instead of hiding it.
                 journalField("state"), journalField("page_shown"),
-                -- THE LEADING HYPOTHESIS for the mechanism. The engine offers 8 pages
-                -- and hdmod returns 20; returning 8 with the mod's own ids does not
-                -- crash, so it is the GROWTH that kills it, which means something
-                -- downstream is sized for the count the engine passed in.
-                -- `max_page_count` is the one writable field on JournalUI that could
-                -- BE that size, and HANDOFF.md has flagged it unread for two
-                -- sessions. If it reads 8 here, the fix is to raise it before
-                -- returning a longer list rather than to truncate the journal.
                 journalField("max_page_count"),
                 #bits > 0 and table.concat(bits, " ; ") or "no hosted env")
             pcall(DesyncLog.traceNote, "%s", line)
             pcall(DesyncLog.earlyEvent, "%s", line)
             journalNote("%s", line)
         end)
-        -- Normally returns NOTHING: a probe must not become a second opinion on the
-        -- page list. Under the flag it deliberately does become one -- see
-        -- NO_JOURNAL_PAGES_FLAG.
-        if pages ~= nil then
-            local restore = false
-            pcall(function()
-                -- PackPath() rather than the NO_JOURNAL_PAGES_FLAG local: this
-                -- function is defined ABOVE that declaration, so the name would
-                -- resolve to a nil GLOBAL and io.open(nil) would fail inside this
-                -- very pcall -- an experiment that silently does not run.
-                local h = io.open(PackPath("mo_nojournalpages.on"), "r")
-                if h ~= nil then
-                    h:close()
-                    restore = true
-                end
-            end)
-            -- A STORY PAGE PAST THE ENGINE'S COUNT IS REACHED BY WINDOWING, NOT GROWTH.
-            --
-            -- Overlunky's show_journal writes `current_page = page` after this
-            -- callback returns, with no bounds check, so the list must contain the
-            -- page being opened. hdmod's tutorial opens 10 on level 2, 14 on level 3
-            -- and 18 after it, against an engine list of 8.
-            --
-            -- dev61 let hdmod's own (longer) list through to reach them. That grew
-            -- the list, and growing it is the hosted crash: a capture on level 2
-            -- read `NOT overriding -- the mod is opening page 10` and died straight
-            -- after. 8 pages has never crashed, anywhere -- so hand the engine 8
-            -- pages that ARE the story entries being shown, and point the journal at
-            -- the right one of them once show_journal returns (see the sandbox's
-            -- show_journal). hdmod draws each page from its own id
-            -- (`page_number - page_offset`), so a window draws the right content.
-            --
-            -- The spread being opened becomes the window's FIRST spread: offset =
-            -- page - 2. That covers any story lock up to 8 pages, and keeps
-            -- left/right parity, because hdmod only ever opens an even page (its
-            -- locks start odd and open at start + 1). Any window page past the end
-            -- of hdmod's 20 story entries sits beyond the lock, where it never lets
-            -- the player flip, so it is never drawn.
-            --
-            -- Only the story chapter (8), because 600 is the story chapter's id base
-            -- in hdmod's numbering -- the same assumption `sameids` makes below.
-            if restore then
-                module.journalWindow = nil -- every chapter load decides afresh
-                local opening = module.pendingJournalOpen
-                local wantPage = nil
-                if opening ~= nil and tonumber(opening.chapter) == tonumber(chapter) then
-                    wantPage = tonumber(opening.page)
-                end
-                local have = 0
-                pcall(function()
-                    have = #pages
-                end)
-                if wantPage ~= nil and tonumber(chapter) == 8 and have > 0
-                    and wantPage > have then
-                    local offset = math.floor(wantPage) - 2
-                    if offset % 2 ~= 0 then
-                        offset = offset - 1 -- never flip which side a page is on
-                    end
-                    if offset < 0 then
-                        offset = 0
-                    end
-                    local window = {}
-                    for i = 1, have do
-                        window[i] = 600 + offset + i
-                    end
-                    module.journalWindow = { chapter = 8, offset = offset, token = opening }
-                    local said = string.format(
-                        "journal chapter %s: WINDOW -- the mod is opening page %d and the"
-                        .. " engine built %d, so it gets story pages %d..%d (ids %d..%d),"
-                        .. " opened at engine page %d. No growth.",
-                        tostring(chapter), wantPage, have, offset + 1, offset + have,
-                        window[1], window[have], wantPage - offset)
-                    pcall(DesyncLog.traceNote, "%s", said)
-                    pcall(DesyncLog.earlyEvent, "%s", said)
-                    journalNote("%s", said)
-                    return window
-                end
-                -- Any OTHER chapter opened past the engine's count: no window is
-                -- defined for it, and every clamp below returns the engine's count --
-                -- which is an index off the end, i.e. a crash that is certain. The
-                -- mod's own list is the only one containing the page, so it stands.
-                -- hdmod never does this today; this is so it cannot be reached.
-                if wantPage ~= nil and wantPage > have then
-                    local said = string.format(
-                        "journal chapter %s: NOT overriding -- opening page %d of %d and"
-                        .. " no window is defined for this chapter.",
-                        tostring(chapter), wantPage, have)
-                    pcall(DesyncLog.earlyEvent, "%s", said)
-                    journalNote("%s", said)
-                    return
-                end
-            end
-            if restore then
-                -- The flag file's CONTENTS pick which property of the mod's
-                -- substitution to reproduce, so one launch answers one question:
-                --
-                --   (empty)/restore  the engine's own list, unchanged -- the known
-                --                    non-crashing control
-                --   sameids          the engine's COUNT, but ids from 601 up: if
-                --                    this crashes, the ID RANGE is what kills it
-                --   grow             the mod's COUNT (20), but ids in the engine's
-                --                    own range: if this crashes, GROWING the page
-                --                    vector is what kills it
-                --
-                -- Exactly one of those two should crash. Both crashing means the
-                -- two interact; neither means the substitution is innocent after all
-                -- and something else about the mod's own return value matters.
-                -- DEFAULT IS `sameids`, the mode that both stops the crash AND
-                -- leaves the mod's own content on the page. It used to be `restore`
-                -- (the engine's own list) -- which is the non-crashing CONTROL for an
-                -- experiment, not the thing a player wants: the journal opens showing
-                -- VANILLA pages instead of hdmod's. A capture of exactly that is what
-                -- prompted this: the flag file was created empty, the crash stopped,
-                -- and the content was silently wrong. `restore` is still available by
-                -- writing it in the file.
-                local mode = "sameids"
-                pcall(function()
-                    local h = io.open(PackPath("mo_nojournalpages.on"), "r")
-                    if h ~= nil then
-                        local body = h:read("*a") or ""
-                        h:close()
-                        body = body:gsub("%s+", "")
-                        if body ~= "" then
-                            mode = body
-                        end
-                    end
-                end)
-                local copy = {}
-                pcall(function()
-                    local n = #pages
-                    if mode == "sameids" then
-                        for i = 1, n do
-                            copy[i] = 600 + i
-                        end
-                    elseif mode == "grow" then
-                        for i = 1, 20 do
-                            copy[i] = pages[((i - 1) % n) + 1]
-                        end
-                    else
-                        for i = 1, n do
-                            copy[i] = pages[i]
-                        end
-                    end
-                end)
-                local head = {}
-                for i = 1, (#copy < 6 and #copy or 6) do
-                    head[#head + 1] = tostring(copy[i])
-                end
-                local said = string.format(
-                    "journal chapter %s: OVERRIDING the page list, mode=%s ->"
-                    .. " #%d { %s%s } (mo_nojournalpages.on)", tostring(chapter),
-                    mode, #copy, table.concat(head, ", "), #copy > 6 and ", ..." or "")
-                pcall(DesyncLog.traceNote, "%s", said)
-                pcall(DesyncLog.earlyEvent, "%s", said)
-                journalNote("%s", said)
-                return copy
-            end
-        end
+        -- Returns NOTHING: a probe must not become a second opinion on the page list. Which of several callbacks the engine asks
+        -- last is not fixed either, so what a mod returns is cut where the mod registers (journal.fitted).
     end, ON.POST_LOAD_JOURNAL_CHAPTER)
 
     -- Collapse state for the page-render probe below: one line per DISTINCT shape,
@@ -639,11 +1023,7 @@ function module.installJournalProbe()
                 lastRenderShape = shape
                 renderRepeats = 0
                 journalNote("journal page render (%s)", shape)
-                -- journal_ui is unreadable at POST_LOAD_JOURNAL_CHAPTER (every field
-                -- came back "attempt to index a nil value" -- the UI does not exist
-                -- yet at chapter-load time). Here it demonstrably does, because it is
-                -- drawing. This is the one place max_page_count CAN be read, and it
-                -- is the leading candidate for the size the grown list overflows.
+                -- (at POST_LOAD_JOURNAL_CHAPTER some builds could not read these)
                 journalNote("  journal_ui at render: state=%s page_shown=%s"
                     .. " max_page_count=%s", journalField("state"),
                     journalField("page_shown"), journalField("max_page_count"))
@@ -658,31 +1038,65 @@ function module.installJournalProbe()
     return true
 end
 
---- Hand a hosted mod its save data again, WITHOUT restarting the game.
+--- What a hosted mod loads from and saves to in place of the engine's context, which
+--- would be OUR pack's `save.dat` for every hosted mod alike (src/saveShare.lua).
+--- @param mod string?
+--- @param event any # ON.LOAD or ON.SAVE
+--- @return table?
+local function saveContext(mod, event)
+    local share = rawget(_G, "SaveShare")
+    if mod == nil or type(share) ~= "table" or type(share.context) ~= "function" then
+        return nil
+    end
+    return share.context(mod, event)
+end
+
+--- A hosted mod's callback for one of the two, with that context.
+--- @param fn function
+--- @param event any
+--- @param mod string?
+--- @return function
+local function withOwnSave(fn, event, mod)
+    return function(context, ...)
+        return fn(saveContext(mod, event) or context, ...)
+    end
+end
+
+--- Hand the hosted mods their save data again, WITHOUT restarting the game.
 ---
---- Playlunky reads a pack's `save.dat` once, at script load, and passes it to
---- ON.LOAD. That is why a save arriving mid-session used to need a restart to
---- mean anything -- and a restart is not a thing you can ask of somebody who
---- just matchmade into a lobby.
+--- Playlunky passes a script its save data once, at the start. That is why a save
+--- arriving mid-session used to need a restart to mean anything -- and a restart is
+--- not a thing you can ask of somebody who just matchmade into a lobby.
 ---
 --- Hosting removes the problem. The mod's ON.LOAD handler is an ordinary Lua
 --- function in OUR state, so it can simply be called again. The context it
 --- receives only has to answer `:load()`; the HD mod's handler (lib/save.lua)
 --- calls exactly that, decodes the JSON, and re-runs its own migration, load and
 --- post-load callbacks -- which is a full reload of its save state in place.
---- @param text string # the save.dat contents to load, or "" for an empty save
+--- @param only string? # this mod alone
 --- @return integer # how many handlers ran
-function module.reloadSaveData(text)
-    local context = { load = function() return text end }
+function module.reloadSaveData(only)
     local ran = 0
     for _, handler in ipairs(module.loadHandlers) do
+        local context = (only == nil or only == handler.mod) and saveContext(handler.mod, ON_LOAD) or nil
         -- pcall each: one mod's loader throwing must not strand the rest, and
         -- this runs on a peer that has just joined somebody else's room.
-        if pcall(handler, context) then
+        if context ~= nil and pcall(handler.fn, context) then
             ran = ran + 1
         end
     end
     return ran
+end
+
+--- Have a hosted mod save now, as the engine does with every change of the screen.
+--- @param mod string
+function module.saveNow(mod)
+    for _, handler in ipairs(module.saveHandlers) do
+        local context = handler.mod == mod and saveContext(mod, ON_SAVE) or nil
+        if context ~= nil then
+            pcall(handler.fn, context)
+        end
+    end
 end
 
 --- Registration APIs a Playlunky script can call. In inert mode each is replaced
@@ -772,6 +1186,45 @@ local NOT_A_CALLBACK_ID = {
     set_post_render_screen = true,
 }
 
+--- The hosted sound callbacks a simulation server keeps from the engine (dev117).
+---
+--- Overlunky copies a sound callback, and with it a reference into the Lua state, on
+--- the audio thread before it takes the Lua lock, and drops the copy after letting go
+--- of it (sound_manager.cpp, EventInstanceCallback). The main thread may be running Lua
+--- meanwhile, or, in a level's teardown, dropping the references of the entities it
+--- destroys, which takes no lock either. A program with that locking and nothing else
+--- aborts or corrupts its heap within seconds. Room FVSF's server game ended in an
+--- abort (0xc0000409, 7) in the teardown of 1-3.
+---
+--- Nothing here can lock it. A server's game has nobody to hear it, so there the mod's
+--- sound callbacks stop at us: registered, counted and cleared with the ids the engine
+--- would have given, which are the players', and never called. A player's game is as it
+--- was. `mo_soundhooks.on` in the server's pack folder hands them to the engine again.
+module.keptSounds = { flag = PackPath("mo_soundhooks.on"), lastId = 0, held = {} }
+
+--- @return boolean
+function module.keepsSounds()
+    local net = rawget(_G, "Network")
+    if net == nil or type(net.isServer) ~= "function" or net.isServer() ~= true then
+        return false
+    end
+    local handle = io.open(module.keptSounds.flag, "r")
+    if handle ~= nil then
+        handle:close()
+        return false
+    end
+    return true
+end
+
+--- @param cb any # held, as the engine holds it
+--- @return integer # the engine counts them from 1, whatever the script's other ids
+function module.keepSound(cb)
+    local kept = module.keptSounds
+    kept.lastId = kept.lastId + 1
+    kept.held[kept.lastId] = cb
+    return kept.lastId
+end
+
 --- ON's names by value, for the label on a hosted callback (see Callbacks.hosted).
 local onNames = nil
 
@@ -839,7 +1292,9 @@ function module.registrationsSinceLastFloor()
         local now = tally[name] or 0
         local delta = now - (tallyAtLastFloor[name] or 0)
         if delta > 0 then
-            parts[#parts + 1] = string.format("%s +%d", name, delta)
+            parts[#parts + 1] = string.format("%s +%d%s", name, delta,
+                name == "set_vanilla_sound_callback" and module.keptSounds.lastId > 0
+                    and " (kept from the engine)" or "")
         end
         tallyAtLastFloor[name] = now
     end
@@ -892,7 +1347,7 @@ module.skipTextures = false
 local NO_TEXTURES_FLAG = PackPath("mo_notextures.on")
 
 --- Run a hosted mod against the RAW primitives: real `pairs`, real `math.random`,
---- the engine's own `get_frame`/`get_ms`, and no ON.FRAME remap.
+--- the engine's own `get_frame`/`get_ms`, and its callbacks when the engine has them.
 ---
 --- This is a bisection tool, not a mode anyone should play in -- a networked run
 --- with it on desyncs exactly as it did before any of this existed. It is here
@@ -920,19 +1375,6 @@ local NO_DETERMINISM_FLAG = PackPath("mo_nodeterminism.on")
 --- per-mod profile lines, and the re-raise of a Lua error as our own -- all
 --- diagnostics, none of them behaviour the mod can see.
 local NO_WRAP_FLAG = PackPath("mo_nowrap.on")
-
---- Put the ENGINE's own journal page list back, undoing a hosted mod's substitution.
----
---- hdmod replaces the story chapter's 8 real pages (ids 2..9) with 20 fabricated
---- ones (601..620) and draws them itself. That substitution is the last thing in
---- this path never tested rather than assumed, and the engine dies immediately after
---- accepting it. Our probe is registered after the mod's, so returning the original
---- list here overrides it -- IF Overlunky takes the last non-nil return rather than
---- the first, which this run also settles: a journal showing vanilla story pages
---- means ours won, hdmod's custom pages means it did not and the test is void.
----
---- Diagnostic. With it on the mod's journal is wrong on purpose.
-local NO_JOURNAL_PAGES_FLAG = PackPath("mo_nojournalpages.on")
 
 --- Calls known to kill this machine, remembered ACROSS boots.
 ---
@@ -1114,79 +1556,1333 @@ local function gateFirstFor(fn, event)
     return sync.gateFirst(fn)
 end
 
---- The engine counts these in its frame counter, so they are the ones a frame the
---- gate holds can move (see heldProofTimer).
-local HELD_PROOF_TIMERS = {
-    set_global_interval = true,
-    set_global_timeout = true,
+-- ----------------------------------------------------------------- what spawns are watched
+--
+-- What the hosted mods' post-spawn callbacks watch (dev101): callback id -> { mask,
+-- types } (types nil: whatever the mask lets through), from registration to clear.
+-- Such a callback is where a mod puts its own hooks on the entity that has just
+-- spawned, and Overlunky keeps those hooks by the entity's address, out of the saved
+-- game: a load that goes back over the spawn leaves them (the replay's spawn adds a
+-- second set) and one that goes back over a death finds them gone. A drill's report
+-- marks the entities of these types that came or went in the stretch it played again
+-- (rollback.lua, "the stretch's entities"). A callback cleared by a bare
+-- clear_callback() inside itself stays listed: it errs toward marking.
+module.spawnWatch = {}
+
+--- @param id integer
+--- @param mask any
+--- @param ... any # the types, as the engine takes them: one table, or each one
+local function watchSpawns(id, mask, ...)
+    local types = nil
+    local first = ...
+    if type(first) == "table" then
+        types = {}
+        for _, ty in ipairs(first) do
+            if type(ty) == "number" then
+                types[ty] = true
+            end
+        end
+    elseif first ~= nil then
+        types = {}
+        for i = 1, select("#", ...) do
+            local ty = (select(i, ...))
+            if type(ty) == "number" then
+                types[ty] = true
+            end
+        end
+    end
+    if types ~= nil and next(types) == nil then
+        types = nil -- an empty list: every type, as the engine reads it
+    end
+    module.spawnWatch[id] = { mask = tonumber(mask) or 0, types = types }
+end
+
+local searchFlags = {} -- type -> its MASK bits (get_type), read once
+
+--- Would a post-spawn callback of a hosted mod see an entity of this type spawn?
+--- (The spawn flags aside: they say how it came, not what it is.)
+--- @param ty integer
+--- @return boolean
+function module.spawnWatched(ty)
+    for id, w in pairs(module.spawnWatch) do
+        if (w.types == nil or w.types[ty]) and not module.regShut(id) then
+            if w.mask == 0 then
+                return true
+            end
+            local flags = searchFlags[ty]
+            if flags == nil then
+                flags = 0
+                pcall(function()
+                    flags = math.floor(get_type(ty).search_flags)
+                end)
+                searchFlags[ty] = flags
+            end
+            if flags & math.floor(w.mask) ~= 0 then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+-- ----------------------------------------------------------------- hosted timers
+--
+-- A hosted mod's timers are kept here, in Lua, and not by the engine (dev99).
+--
+-- Overlunky keeps a script's timers in maps of its own, outside the game's heap: the
+-- level timers (set_timeout, set_interval) count state.time_level, the global ones
+-- (set_global_interval, set_global_timeout) the engine's frame counter. A rollback
+-- (rollback.lua) loads a save of the heap and plays its frames again, and neither map
+-- goes back with it:
+--   * a timeout that fired after the checkpoint is gone, so the frames played again
+--     never see it fire; one set after it is still waiting when the replay sets it
+--     again, and fires twice;
+--   * the engine fires level timers from inside update_state(), before the replayed
+--     frame's POST_UPDATE and GAMEFRAME passes, which the replay runs after it: they
+--     read a clock and a random stream the first play did not hand them;
+--   * the frame counter is in the heap, so a load takes it back by the stretch
+--     replayed, and an engine interval waits until the counter is past where it last
+--     ran: the global timers stood still through the replay, and as long again after.
+-- 2.5 sets from 5 to 409 timeouts a floor, and one global interval (room OAJZ's floor
+-- blocks).
+--
+-- So each one is ours: an id of our own, its due frame or its count kept here, and
+-- run in the order the mod set them by a dispatcher of each kind which IS an engine
+-- timer, so they run exactly where the engine runs timers. A rollback keeps and puts
+-- back all of it (timersCapture), runs a replayed frame's timers at that frame's turn
+-- (replayGlobalTimers, replayLevelTimers), and sets the dispatchers again after a load
+-- (endReplayTimers). Global timers count the frames the world moved, as they have
+-- since dev78 (stepGlobal), solo too. Level timers are ours only in a room -- where
+-- Determinism is in force and a rollback can happen: alone the engine keeps them.
+
+--- Ours count from here: the engine hands out one id per registration, from 0.
+local TIMER_ID_BASE = 0x40000000
+
+local hostedTimers = {
+    nextId = TIMER_ID_BASE,
+    level = {},       -- id -> { id, fn, frames, interval, due | lastRan, cleared }
+    global = {},      -- id -> { id, fn, frames, once, seen, counted, due, fresh, cleared }
+    running = nil,    -- the timer whose callback is running now
+    levelId = nil,    -- the engine's id of the level-timer dispatcher, while it is set
+    globalId = nil,   -- ...and of the global-timer dispatcher
+    levelRanAt = nil, -- the engine frame each last ran on (the watchdog's)
+    globalRanAt = nil,
+    levelSkip = nil,  -- an engine frame whose timers a replay ran already (endReplayTimers)
+    globalSkip = nil,
+    virtual = nil,    -- in a replay: the engine frame the first play was on (beginReplayTimers)
+    ofFloor = nil,    -- the first id that can have been set since this floor was about to be built (timersGoBy)
 }
 
---- A hosted mod's global timer, counted in the frames the world moved.
----
---- set_global_interval and set_global_timeout count the engine's frame counter, and
---- that counter moves on a frame the lockstep gate holds: room VOYY's profile counted
---- ~40 more GAMEFRAMEs than POST_UPDATEs per ten seconds of 4-2 on the machine that
---- stalled, and GAMEFRAME fires exactly when that counter moves. So a mod's global
---- timer came due earlier, in simulated time, on the machine that stalled more.
----
---- Hosted, each one is the engine's own interval of one frame, run whenever the
---- counter moves, counting only the frames the gate did not hold. With nothing held
---- -- every frame in solo -- it fires where the engine's would: an interval at once
---- and then every `frames`, a timeout once after `frames`. The mod's callback is
---- only called when it is due, so its profile line and its trace mark mean what they
---- did. Its return still ends an interval (false), as it would unhosted.
---- @param fn function   # the mod's callback, already wrapped by Callbacks.hosted
---- @param frames number
---- @param once boolean  # a timeout
---- @return function
-local function heldProofTimer(fn, frames, once)
+--- Which APIs set a timer, and of which kind.
+local HOSTED_TIMER_APIS = {
+    set_timeout = "level",
+    set_interval = "level",
+    set_global_timeout = "global",
+    set_global_interval = "global",
+}
+
+--- The engine's frame counter (the real get_frame: a hosted mod's is our clock).
+--- @return integer?
+local function engineFrame()
     local getFrame = rawget(_G, "get_frame")
-    local function engineFrame()
-        if type(getFrame) ~= "function" then
-            return nil
-        end
-        local ok, f = pcall(getFrame)
-        if ok and type(f) == "number" then
-            return math.floor(f)
-        end
+    if type(getFrame) ~= "function" then
         return nil
     end
-    local seen = engineFrame()
-    local counted = 0
-    local due = not once -- an interval runs on its first frame, as the engine's does
-    local spent = false  -- a timeout that has run, even if it threw
-    return function(...)
-        if spent then
-            -- An error out of the mod's timeout reaches the engine, which then keeps
-            -- the poll, as it keeps any interval whose callback failed. The engine's
-            -- own timeout is gone after one try whatever happens; so is this.
+    local ok, f = pcall(getFrame)
+    if ok and type(f) == "number" then
+        return math.floor(f)
+    end
+    return nil
+end
+
+--- Is a rollback replay running?
+--- @return boolean
+local function timersReplaying()
+    local rb = rawget(_G, "Rollback")
+    return type(rb) == "table" and rb.resimulating == true
+end
+
+--- What a global timer counts by: the engine's frame -- or in a replay, the one the
+--- first play was on for the frame being played again, the counter standing still.
+--- @return integer?
+local function timerFrame()
+    if hostedTimers.virtual ~= nil and timersReplaying() then
+        return hostedTimers.virtual
+    end
+    return engineFrame()
+end
+
+--- What a level timer counts by.
+--- @return integer
+local function timeLevel()
+    local ok, t = pcall(function()
+        return tonumber(get_local_state().time_level)
+    end)
+    if ok and t ~= nil then
+        return math.floor(t)
+    end
+    return 0
+end
+
+--- A frame count the engine would take as one (it converts to an int), or nil: then
+--- the call goes to the engine as it is, and does whatever it does there.
+--- @param frames any
+--- @return integer?
+local function timerFrames(frames)
+    if type(frames) ~= "number" or frames ~= frames or math.abs(frames) >= 2147483647 then
+        return nil
+    end
+    if frames >= 0 then
+        return math.floor(frames)
+    end
+    return math.ceil(frames)
+end
+
+--- @param list table
+--- @return integer[] # its ids, in the order they were set
+local function timerOrder(list)
+    local ids = {}
+    for id in pairs(list) do
+        ids[#ids + 1] = id
+    end
+    table.sort(ids)
+    return ids
+end
+
+--- The bottom of a hosted timer's run, as a frame of its own: what a bare
+--- clear_callback() looks for on the stack (timersOwnClear). Never a tail call.
+--- @param t table
+--- @return any
+local function timerBoundary(t)
+    local r = t.fn()
+    return r
+end
+
+--- Run one timer's callback (the mod's, through Callbacks.hosted). A bare
+--- clear_callback() made by it clears it.
+--- @param t table
+--- @return boolean ok, any result
+local function runHostedTimer(t)
+    local outer = hostedTimers.running
+    hostedTimers.running = t
+    local ok, r = pcall(timerBoundary, t)
+    hostedTimers.running = outer
+    return ok, r
+end
+
+--- @param t table
+local function forgetTimer(t)
+    t.cleared = true
+    -- only this one: a rollback's restore may have put another under its id
+    if hostedTimers.level[t.id] == t then
+        hostedTimers.level[t.id] = nil
+    end
+    if hostedTimers.global[t.id] == t then
+        hostedTimers.global[t.id] = nil
+    end
+end
+
+--- Every level timer that is due, in the order the mod set them, as the engine runs
+--- its own: after every script callback of the update. `fromEngine` false: the frame
+--- is one a replay plays again (rollback.lua), at that frame's turn.
+--- @param fromEngine boolean
+local function dispatchLevelTimers(fromEngine)
+    if fromEngine then
+        if timersReplaying() then
+            return -- the replay runs it, at the replayed frame's turn
+        end
+        local frame = engineFrame()
+        hostedTimers.levelRanAt = frame
+        local skip = hostedTimers.levelSkip
+        hostedTimers.levelSkip = nil
+        if skip ~= nil and skip == frame then
+            return -- run already, by the replay that ended in this frame
+        end
+    end
+    if next(hostedTimers.level) == nil then
+        return
+    end
+    local now = timeLevel()
+    local raised = nil
+    -- Nobody here finds the world stopped by this one player's pause menu (InputSync.ownMenu), whose flag is up again by
+    -- now: their turn is behind all callbacks.
+    local menu = rawget(_G, "InputSync") ~= nil and InputSync.ownMenu or nil
+    if menu ~= nil then
+        menu.hide()
+    end
+    for _, id in ipairs(timerOrder(hostedTimers.level)) do
+        local t = hostedTimers.level[id]
+        if t ~= nil and not t.cleared then
+            if t.interval then
+                if now >= t.lastRan + t.frames then
+                    local ok, keep = runHostedTimer(t)
+                    t.lastRan = now
+                    if not ok then
+                        raised = raised or keep
+                    elseif keep == false then
+                        forgetTimer(t)
+                    end
+                end
+            elseif now >= t.due then
+                forgetTimer(t) -- gone after one try, as the engine's is
+                local ok, err = runHostedTimer(t)
+                if not ok then
+                    raised = raised or err
+                end
+            end
+        end
+    end
+    if menu ~= nil then
+        menu.show()
+    end
+    if raised ~= nil and fromEngine then
+        error(raised, 0) -- for the engine to report, as it reported the mod's own timer's
+    end
+end
+
+--- One step of a global timer: the frames the world moved since its last step are
+--- counted -- one the gate held is not -- and when they reach `frames` its callback
+--- runs. What a hosted global timer has done since dev78, with its state kept here,
+--- where a rollback can keep it too.
+---
+--- The engine's own counts its frame counter, which moves on a frame the lockstep gate
+--- holds: room VOYY's profile counted ~40 more GAMEFRAMEs than POST_UPDATEs per ten
+--- seconds of 4-2 on the machine that stalled, so a mod's global timer came due
+--- earlier, in simulated time, on the machine that stalled more. With nothing held --
+--- every frame in solo -- this fires where the engine's would: an interval at once and
+--- then every `frames`, a timeout once after `frames`.
+--- @param t table
+--- @return boolean? ok, any err # nil: its callback did not run
+local function stepGlobal(t)
+    local now = timerFrame()
+    -- one of `frames` > 0 the engine called once a frame its counter moved, and one of
+    -- none at all on every update; a new one at the first chance either way
+    if t.frames > 0 and not t.fresh and now ~= nil and now == t.seen then
+        return nil
+    end
+    t.fresh = false
+    local moved = 1
+    if now ~= nil and t.seen ~= nil then
+        moved = now - t.seen
+    end
+    if now ~= nil then
+        t.seen = now
+    end
+    if gateHeld() then
+        return nil -- a frame the world did not move: not counted, and still running
+    end
+    if moved > 0 then
+        t.counted = t.counted + moved
+    end
+    if not t.due and t.counted < t.frames then
+        return nil
+    end
+    t.due = false
+    t.counted = 0
+    if t.once then
+        forgetTimer(t) -- gone after one try, as the engine's is
+        return runHostedTimer(t)
+    end
+    local ok, keep = runHostedTimer(t)
+    if ok and keep == false then
+        forgetTimer(t) -- an interval that returns false ends, as it would unhosted
+    end
+    return ok, keep
+end
+
+--- Every global timer, a step each, in the order the mod set them, as the engine runs
+--- its own: before the script callbacks of the update. `fromEngine` false: a replayed
+--- frame's (rollback.lua).
+--- @param fromEngine boolean
+local function dispatchGlobalTimers(fromEngine)
+    if fromEngine then
+        if timersReplaying() then
+            return -- the replay runs it, at the replayed frame's turn
+        end
+        local frame = engineFrame()
+        hostedTimers.globalRanAt = frame
+        local skip = hostedTimers.globalSkip
+        hostedTimers.globalSkip = nil
+        if skip ~= nil and skip == frame then
+            return -- run already, by the replay that ended in this frame
+        end
+    end
+    if next(hostedTimers.global) == nil then
+        return
+    end
+    local raised = nil
+    for _, id in ipairs(timerOrder(hostedTimers.global)) do
+        local t = hostedTimers.global[id]
+        if t ~= nil and not t.cleared then
+            local ok, err = stepGlobal(t)
+            if ok == false then
+                raised = raised or err
+            end
+        end
+    end
+    if raised ~= nil and fromEngine then
+        error(raised, 0)
+    end
+end
+
+--- The engine's own clear_callback, for our dispatchers.
+--- @param id integer?
+local function clearDispatcher(id)
+    local clear = rawget(_G, "clear_callback")
+    if id ~= nil and type(clear) == "function" then
+        pcall(clear, id)
+    end
+end
+
+--- Each dispatcher is an engine timer, set when the first timer of its kind is: at
+--- an interval of 0 frames, which the engine runs on every update -- for as long as
+--- its counter is not behind where it last ran, which after a load it is (see
+--- module.rearmTimers).
+local function armLevelDispatcher()
+    if hostedTimers.levelId ~= nil then
+        return
+    end
+    local real = rawget(_G, "set_interval")
+    if type(real) ~= "function" then
+        return
+    end
+    local ok, id = pcall(real, function()
+        dispatchLevelTimers(true)
+    end, 0)
+    if ok and type(id) == "number" then
+        hostedTimers.levelId = id
+        hostedTimers.levelRanAt = engineFrame()
+    end
+end
+
+local function armGlobalDispatcher()
+    if hostedTimers.globalId ~= nil then
+        return
+    end
+    local real = rawget(_G, "set_global_interval")
+    if type(real) ~= "function" then
+        return
+    end
+    local ok, id = pcall(real, function()
+        dispatchGlobalTimers(true)
+    end, 0)
+    if ok and type(id) == "number" then
+        hostedTimers.globalId = id
+        hostedTimers.globalRanAt = engineFrame()
+    end
+end
+
+--- A timer the mod sets: ours, and its id, or nil for the engine to keep instead -- a
+--- frame count the engine would not take as one, a level timer outside a room, or no
+--- engine timer to run ours from.
+--- @param name string    # the API the mod called
+--- @param fn function    # its callback, through Callbacks.hosted
+--- @param frames any
+--- @param inRoom function
+--- @return integer?
+local function hostTimer(name, fn, frames, inRoom)
+    local kind = HOSTED_TIMER_APIS[name]
+    local n = timerFrames(frames)
+    if kind == nil or n == nil then
+        return nil
+    end
+    if kind == "level" then
+        if not inRoom() then
+            return nil
+        end
+        armLevelDispatcher()
+        if hostedTimers.levelId == nil then
+            return nil
+        end
+    else
+        armGlobalDispatcher()
+        if hostedTimers.globalId == nil then
+            return nil
+        end
+    end
+    local id = hostedTimers.nextId
+    hostedTimers.nextId = id + 1
+    if kind == "level" then
+        local now = timeLevel()
+        local t = { id = id, fn = fn, frames = n, interval = name == "set_interval" }
+        if t.interval then
+            t.lastRan = now
+        else
+            t.due = now + n
+        end
+        hostedTimers.level[id] = t
+    else
+        local once = name == "set_global_timeout"
+        hostedTimers.global[id] = {
+            id = id, fn = fn, frames = n, once = once, seen = timerFrame(), counted = 0,
+            -- an interval runs on its first frame, as the engine's does
+            due = not once, fresh = true,
+        }
+    end
+    return id
+end
+
+--- Clear one of ours, by the id the mod was given. False: not one of ours.
+--- @param id any
+--- @return boolean
+local function forgetHostedTimer(id)
+    local t = hostedTimers.level[id] or hostedTimers.global[id]
+    if t == nil then
+        -- one that has fired, been cleared, or was set in frames a rollback took back:
+        -- still ours, and the engine never had it
+        return type(id) == "number" and id >= TIMER_ID_BASE
+    end
+    forgetTimer(t)
+    return true
+end
+
+--- Was this bare clear_callback() made by the running timer itself, rather than by an
+--- engine callback nested inside it (a spawn hook it set off)? Up from the caller, as
+--- determinism.lua's clearIsEntrysOwn looks for its own boundary.
+--- @return boolean
+local function timersOwnClear()
+    local dbg = rawget(_G, "debug")
+    if type(dbg) ~= "table" or type(dbg.getinfo) ~= "function" then
+        return true -- cannot look; the engine's "current callback" would be our dispatcher
+    end
+    local co = rawget(_G, "coroutine")
+    if type(co) == "table" and type(co.running) == "function" then
+        local _, isMain = co.running()
+        if isMain == false then
+            return true -- the engine calls back on the main thread only
+        end
+    end
+    local getinfo = dbg.getinfo
+    for depth = 2, 200 do
+        local info = getinfo(depth, "fS")
+        if type(info) ~= "table" then
             return false
         end
-        local now = engineFrame()
-        local moved = 1
-        if now ~= nil and seen ~= nil then
-            moved = now - seen
+        if info.func == timerBoundary then
+            return true
         end
-        if now ~= nil then
-            seen = now
+        if info.what == "C" and info.func ~= pcall and info.func ~= xpcall then
+            return false
         end
-        if gateHeld() then
-            return -- a frame the world did not move: not counted, and still running
-        end
-        if moved > 0 then
-            counted = counted + moved
-        end
-        if not due and counted < frames then
+    end
+    return false
+end
+
+--- A bare clear_callback() from inside one of the mod's timers clears that timer: the
+--- engine is running our dispatcher, which is what its "current callback" would be.
+--- @return boolean # it was one of ours, and it is cleared
+function module.clearRunningTimer()
+    local t = hostedTimers.running
+    if t == nil or not timersOwnClear() then
+        return false
+    end
+    forgetTimer(t)
+    return true
+end
+
+--- A screen load (a tail of PRE_LOAD_SCREEN, after every callback of it): the engine
+--- drops a script's level timers there, and ours go with them -- unless a callback
+--- refused the load, or it is a load to or from the options, which the engine leaves
+--- them through. The dispatcher goes too, and is set again by the next one the mod sets.
+local function levelTimersEndWithScreen()
+    if next(hostedTimers.level) == nil and hostedTimers.levelId == nil then
+        return
+    end
+    local det = rawget(_G, "Determinism")
+    if det ~= nil and type(det.passStopped) == "function" and det.passStopped(ON.PRE_LOAD_SCREEN) then
+        return -- refused: the engine keeps them
+    end
+    local options = nil
+    pcall(function()
+        options = SCREEN.OPTIONS
+    end)
+    if options == nil then
+        pcall(function()
+            options = ON.OPTIONS
+        end)
+    end
+    local okS, st = pcall(get_local_state)
+    if options ~= nil and okS and st ~= nil then
+        local okN, through = pcall(function()
+            return st.screen_next == options or st.screen == options
+        end)
+        if okN and through then
             return
         end
-        due = false
-        counted = 0
-        if once then
-            spent = true
-            fn(...)
-            return false -- done: the engine drops the poll
+    end
+    for _, t in pairs(hostedTimers.level) do
+        t.cleared = true
+    end
+    hostedTimers.level = {}
+    clearDispatcher(hostedTimers.levelId)
+    hostedTimers.levelId = nil
+end
+
+--- A floor of a run begins, at the same moment on every game (EventSync.onGateEngaged). A global
+--- interval counts from where the mod has set it: as it was loaded, in the camp, some floors ago. That
+--- is another number of frames on each game by now, and between two floors each counts on for as long as
+--- it is there. So what a mod does every 35 frames came at other frames on each (dev139). From here on it
+--- comes whenever `get_frame()` is a multiple of its frames, also on the game of who has just come in.
+---   One that was set since this floor was about to be built counts from there, as it would by itself. Nearly
+--- always every game has set it at the same moment then. (One that only some of them set there comes at the
+--- others' moments from the next floor on.) And a global timeout is left alone: it comes once, and nobody can say
+--- where the others' is.
+--- @param count integer # what `get_frame()` says to the mods, or any other number that every game of the run has now
+function module.timersGoBy(count)
+    local ofFloor = hostedTimers.ofFloor or hostedTimers.nextId
+    hostedTimers.ofFloor = nil
+    for id, t in pairs(hostedTimers.global) do
+        if id < ofFloor and not t.once and t.frames > 1 then
+            t.counted = count % t.frames
+        end
+    end
+end
+
+--- Set both dispatchers again: an engine timer waits until its counter is back where
+--- it last ran, and a load takes the counters back (rollback.lua, after every replay).
+function module.rearmTimers()
+    clearDispatcher(hostedTimers.levelId)
+    clearDispatcher(hostedTimers.globalId)
+    hostedTimers.levelId, hostedTimers.globalId = nil, nil
+    if next(hostedTimers.level) ~= nil then
+        armLevelDispatcher()
+    end
+    if next(hostedTimers.global) ~= nil then
+        armGlobalDispatcher()
+    end
+end
+
+--- Every frame the world moves: a dispatcher that has not run for frames on end has
+--- been dropped, or waits for a counter a load took back. Set it again.
+local function timersWatchdog()
+    if timersReplaying() then
+        return
+    end
+    local now = engineFrame()
+    if now == nil then
+        return
+    end
+    local function stale(ranAt)
+        return ranAt == nil or math.abs(now - ranAt) > 2
+    end
+    if hostedTimers.levelId ~= nil and next(hostedTimers.level) ~= nil and stale(hostedTimers.levelRanAt) then
+        clearDispatcher(hostedTimers.levelId)
+        hostedTimers.levelId = nil
+        armLevelDispatcher()
+    end
+    if hostedTimers.globalId ~= nil and next(hostedTimers.global) ~= nil and stale(hostedTimers.globalRanAt) then
+        clearDispatcher(hostedTimers.globalId)
+        hostedTimers.globalId = nil
+        armGlobalDispatcher()
+    end
+end
+
+--- A rollback replay begins (rollback.lua), on the world just loaded: the global
+--- timers count its frames from the engine frame that world was kept on.
+function module.beginReplayTimers()
+    hostedTimers.virtual = engineFrame()
+    hostedTimers.levelSkip, hostedTimers.globalSkip = nil, nil
+end
+
+--- The replay is about to simulate its next frame: one engine frame on, as it was the
+--- first time through. The engine counts none while a screen fades, nor in the ankh's scene.
+function module.replayFrameTimers()
+    if hostedTimers.virtual ~= nil and (tonumber(get_local_state().pause) or 0) & 0x22 == 0 then
+        hostedTimers.virtual = hostedTimers.virtual + 1
+    end
+end
+
+--- A replayed frame's global timers, after its POST_UPDATE, where the engine runs them.
+function module.replayGlobalTimers()
+    dispatchGlobalTimers(false)
+end
+
+--- ...and its level timers, after its GAMEFRAME.
+function module.replayLevelTimers()
+    dispatchLevelTimers(false)
+end
+
+--- The replay is over. `rebase`: the world is the replayed one, on the engine frame the
+--- load put back, and the global timers count on from that. `ranLast`: the replay ran
+--- the timers of the frame the game is on itself, so the engine's update now does not.
+--- @param rebase boolean
+--- @param ranLast boolean
+function module.endReplayTimers(rebase, ranLast)
+    local now = engineFrame()
+    if rebase then
+        for _, t in pairs(hostedTimers.global) do
+            t.seen = now
+        end
+    end
+    hostedTimers.virtual = nil
+    module.rearmTimers()
+    if ranLast then
+        hostedTimers.levelSkip, hostedTimers.globalSkip = now, now
+    else
+        hostedTimers.levelSkip, hostedTimers.globalSkip = nil, nil
+    end
+end
+
+--- What a rollback keeps of the hosted timers: every one, as plain data (its callback by
+--- reference), and the next id, so a timer the replayed frames set gets back the id it
+--- had the first time through. When a global one last counted is kept as how many frames ago
+--- that was: a save can be made in a replay too, where they go by a count of their own and the
+--- engine's, which is in the save, stands still (dev138: they came a frame late after a load of
+--- such a one).
+--- @return table
+function module.timersCapture()
+    local level, global = {}, {}
+    local now = timerFrame()
+    for id, t in pairs(hostedTimers.level) do
+        level[id] = { fn = t.fn, frames = t.frames, interval = t.interval, due = t.due,
+            lastRan = t.lastRan }
+    end
+    for id, t in pairs(hostedTimers.global) do
+        global[id] = { fn = t.fn, frames = t.frames, once = t.once,
+            ago = now ~= nil and t.seen ~= nil and now - t.seen or nil,
+            counted = t.counted, due = t.due, fresh = t.fresh }
+    end
+    return { level = level, global = global, nextId = hostedTimers.nextId }
+end
+
+--- @param s table?
+function module.timersRestore(s)
+    if type(s) ~= "table" then
+        return
+    end
+    local level, global = {}, {}
+    local now = engineFrame() -- (as the load has put it back)
+    for id, c in pairs(s.level or {}) do
+        level[id] = { id = id, fn = c.fn, frames = c.frames, interval = c.interval, due = c.due,
+            lastRan = c.lastRan }
+    end
+    for id, c in pairs(s.global or {}) do
+        global[id] = { id = id, fn = c.fn, frames = c.frames, once = c.once,
+            seen = now ~= nil and c.ago ~= nil and now - c.ago or nil,
+            counted = c.counted, due = c.due, fresh = c.fresh }
+    end
+    for _, t in pairs(hostedTimers.level) do
+        t.cleared = true
+    end
+    for _, t in pairs(hostedTimers.global) do
+        t.cleared = true
+    end
+    hostedTimers.level, hostedTimers.global = level, global
+    hostedTimers.nextId = math.tointeger(s.nextId) or hostedTimers.nextId
+    if next(level) ~= nil then
+        armLevelDispatcher()
+    end
+    if next(global) ~= nil then
+        armGlobalDispatcher()
+    end
+end
+
+--- How many hosted timers are waiting, by kind (the tests', and the floor block's).
+--- @return integer level, integer global
+function module.hostedTimerCount()
+    local nl, ng = 0, 0
+    for _ in pairs(hostedTimers.level) do
+        nl = nl + 1
+    end
+    for _ in pairs(hostedTimers.global) do
+        ng = ng + 1
+    end
+    return nl, ng
+end
+
+-- Ours, after every hosted callback of the screen load (determinism.lua's ordered
+-- pass); before every one of a floor that is about to be built; and the watchdog, on every
+-- frame the world moves.
+pcall(function()
+    local det = rawget(_G, "Determinism")
+    if ON ~= nil and ON.PRE_LOAD_SCREEN ~= nil then
+        if det ~= nil and type(det.tail) == "function" then
+            det.tail(ON.PRE_LOAD_SCREEN, "modHost:levelTimers", levelTimersEndWithScreen)
+        else
+            set_callback(levelTimersEndWithScreen, ON.PRE_LOAD_SCREEN)
+        end
+    end
+    if ON ~= nil and ON.PRE_LEVEL_GENERATION ~= nil and det ~= nil and type(det.head) == "function" then
+        det.head(ON.PRE_LEVEL_GENERATION, "modHost:globalTimers", function()
+            hostedTimers.ofFloor = hostedTimers.nextId
+        end)
+    end
+    if ON ~= nil and ON.POST_UPDATE ~= nil then
+        set_callback(timersWatchdog, ON.POST_UPDATE)
+    end
+end)
+
+-- ----------------------------------------------------------- hosted registrations across a load
+--
+-- What a hosted mod registers with the engine, and its own Lua state, are put back by
+-- every load as they were at its save (dev103; its Lua state in hostedState.lua).
+--
+-- Overlunky keeps a script's callbacks -- set_callback, the spawn and tile-code
+-- callbacks -- in maps outside the game's heap, like its timers (dev99) and its entity
+-- hooks (dev102). After a load back over a stretch:
+--   * one the mod registered in the stretch is still there when the replay registers
+--     it again: it runs from the frame the replay starts on, and twice from where the
+--     first play registered it -- and after a drill has gone home, on that machine,
+--     for good;
+--   * one the mod cleared in the stretch is gone for the frames of the replay before
+--     the one that cleared it.
+-- So each one goes to the engine through a gate of ours, and while a load may still go
+-- back to a save, a clear only shuts the gate: the engine keeps the registration, and
+-- calls it, and it does nothing. At every save the ones open go with it; at every load
+-- the ones that save had open are opened again, and every other shut. One shut and in
+-- no save a load can still go back to is cleared with the engine for good (sweep).
+-- Nothing of any mod is named here. Timers are ours already (hosted timers, above),
+-- entity hooks are entityHooks.lua's; a sound callback (another thread), a console
+-- command, a screen's render callback and the instagib hook are left as they were.
+
+--- The registration APIs a load puts back as they were.
+local LEDGER_APIS = {
+    set_callback = true,
+    set_pre_tile_code_callback = true,
+    set_post_tile_code_callback = true,
+    set_pre_entity_spawn = true,
+    set_post_entity_spawn = true,
+}
+
+local hostedRegs = {}  -- engine id -> { id, api, on, owned }: every one the engine has
+local regsOff = 0      -- how many of them are shut
+local regsVersion = 0  -- moves on whenever one opens, shuts, comes or goes
+local regsOnSet, regsOnAt = nil, -1 -- the open ones' ids as of regsVersion
+-- the registration whose callback the engine is running now; false: a hosted
+-- callback not in the ledger
+local runningReg = nil
+-- every capture a load may still go back to (a checkpoint's, a drill's home)
+local regCaptures = setmetatable({}, { __mode = "k" })
+-- the mod's own functions behind every registration of ours: where its Lua state is
+-- reached from (stateRoots)
+local hostedFns = setmetatable({}, { __mode = "k" })
+-- each live sandbox (not the inert spike's): its pack
+local liveEnvs = setmetatable({}, { __mode = "k" })
+local realClear = nil  -- the engine's clear_callback, for a sweep
+
+-- shut: by the mod's own clears; loadShut, loadOpened: by loads; swept: cleared for good
+module.regStats = { shut = 0, loadShut = 0, loadOpened = 0, swept = 0 }
+
+--- Are the hosted mods' registrations and Lua state kept across loads? Not with the
+--- wrapper off (mo_nowrap), which the gate goes in with, nor with `luastate=0`.
+--- @return boolean
+local function stateKept()
+    local hs = rawget(_G, "HostedState")
+    if type(hs) ~= "table" or not hs.enabled then
+        return false
+    end
+    return not module.wrapDisabled()
+end
+module.stateKept = stateKept
+
+--- The mod's own function, past the wrappers it came through (determinism's).
+--- @param fn any
+--- @return any
+local function ownFunction(fn)
+    local det = rawget(_G, "Determinism")
+    if det ~= nil and type(det.innerOf) == "table" then
+        return det.innerOf[fn] or fn
+    end
+    return fn
+end
+
+--- @param fn any
+local function noteHostedFn(fn)
+    local own = ownFunction(fn)
+    if type(own) == "function" then
+        hostedFns[own] = true
+    end
+end
+
+--- The bottom of a gated callback's run, a frame of its own (never a tail call): what
+--- a bare clear_callback() looks for on the stack (regOwnClear).
+local function regBoundary(fn, ...)
+    local value = fn(...)
+    return value
+end
+
+--- @return any
+local function leaveReg(outer, ok, value)
+    runningReg = outer
+    if not ok then
+        error(value, 0)
+    end
+    return value
+end
+
+--- What the engine is handed for a hosted callback: `fn` while `reg` is open, nothing
+--- once it is shut. `reg` false: not in the ledger, only known to be running.
+--- @param reg table|false
+--- @param fn function
+--- @return function
+local function gated(reg, fn)
+    return function(...)
+        if reg and not reg.on then
+            return nil
+        end
+        local outer = runningReg
+        runningReg = reg
+        return leaveReg(outer, pcall(regBoundary, fn, ...))
+    end
+end
+
+--- A hosted ON.USER_DATA callback: the engine runs it on every change to an entity's
+--- user_data, and a load putting one back as its save had it (entityHooks.lua,
+--- "user_data across a load") is no change of the mod's making. It does not run for
+--- that.
+--- @param fn function
+--- @return function
+local function notForARestoredUserData(fn)
+    return function(...)
+        local eh = rawget(_G, "EntityHooks")
+        if type(eh) == "table" and eh.dataRestoring == true then
+            return nil
         end
         return fn(...)
+    end
+end
+
+--- Was this bare clear_callback() made by the running gated callback itself, rather
+--- than by an engine callback nested inside it? Up from the caller to its boundary,
+--- as timersOwnClear and determinism.lua's clearIsEntrysOwn look.
+--- @return boolean
+local function regOwnClear()
+    local dbg = rawget(_G, "debug")
+    if type(dbg) ~= "table" or type(dbg.getinfo) ~= "function" then
+        return false
+    end
+    local getinfo = dbg.getinfo
+    for depth = 2, 400 do
+        local info = getinfo(depth, "fS")
+        if type(info) ~= "table" then
+            return false
+        end
+        if info.func == regBoundary then
+            return true
+        end
+        if info.what == "C" and info.func ~= pcall and info.func ~= xpcall then
+            return false
+        end
+    end
+    return false
+end
+
+--- A registration the engine has handed the mod an id for.
+--- @param reg table
+--- @param id integer
+local function ledgerAdd(reg, id)
+    reg.id = id
+    hostedRegs[id] = reg
+    regsVersion = regsVersion + 1
+end
+
+--- An ordered entry of the mod's whose registration the engine is clearing for good:
+--- no load lists it again (determinism.lua).
+--- @param id any
+local function dropOrderedId(id)
+    local det = rawget(_G, "Determinism")
+    if det ~= nil and type(det.dropOrdered) == "function" then
+        pcall(det.dropOrdered, id)
+    end
+end
+
+--- Gone for good: cleared with the engine (or about to be).
+--- @param reg table
+local function ledgerDrop(reg)
+    if hostedRegs[reg.id] ~= reg then
+        return
+    end
+    hostedRegs[reg.id] = nil
+    if not reg.on then
+        regsOff = regsOff - 1
+    end
+    regsVersion = regsVersion + 1
+    if reg.owned ~= nil then
+        reg.owned[reg.id] = false
+    end
+    module.spawnWatch[reg.id] = nil
+    dropOrderedId(reg.id)
+end
+
+--- @param reg table
+--- @param on boolean
+local function setReg(reg, on)
+    if reg.on == on then
+        return
+    end
+    reg.on = on
+    regsOff = regsOff + (on and -1 or 1)
+    regsVersion = regsVersion + 1
+end
+
+--- May a load still go back to a moment this registration was open in? Only then is
+--- a clear a shut gate rather than the engine's.
+--- @return boolean
+local function regsRestorable()
+    return next(regCaptures) ~= nil
+end
+
+--- Clear with the engine, for good, every shut registration no save a load can still
+--- go back to has open. In id order, so it is the same on every machine that shut
+--- the same ones.
+local function sweepRegs()
+    if regsOff <= 0 then
+        return
+    end
+    local needed, sets = {}, {}
+    for cap in next, regCaptures do
+        local on = cap.on
+        if type(on) == "table" and not sets[on] then
+            sets[on] = true
+            for id in next, on do
+                needed[id] = true
+            end
+        end
+    end
+    local gone = {}
+    for id, reg in next, hostedRegs do
+        if not reg.on and not needed[id] then
+            gone[#gone + 1] = reg
+        end
+    end
+    table.sort(gone, function(a, b) return a.id < b.id end)
+    for _, reg in ipairs(gone) do
+        ledgerDrop(reg)
+        if realClear ~= nil then
+            pcall(realClear, reg.id)
+        end
+        module.regStats.swept = module.regStats.swept + 1
+    end
+end
+
+--- A clear the mod asked for, of a registration in the ledger: the gate shut while a
+--- load may still want it open, else gone. True: dealt with here, the engine keeps it.
+--- @param reg table
+--- @return boolean
+local function shutReg(reg)
+    if not stateKept() or not regsRestorable() then
+        ledgerDrop(reg)
+        return false
+    end
+    if reg.on then
+        setReg(reg, false)
+        module.regStats.shut = module.regStats.shut + 1
+    end
+    return true
+end
+
+--- A bare clear_callback() inside a gated callback of the mod's, made by it: that
+--- registration's, handled as one by its id. nil: not one of these.
+--- @return boolean?
+local function shutRunningReg()
+    local reg = runningReg
+    if type(reg) ~= "table" or hostedRegs[reg.id] ~= reg or not regOwnClear() then
+        return nil
+    end
+    if shutReg(reg) then
+        return true
+    end
+    return false
+end
+
+--- What a rollback keeps of the hosted registrations: the open ones, and which of the
+--- mod's callbacks the ordered passes have listed (determinism.lua). nil when they are
+--- not kept.
+--- @return table?
+function module.callbacksCapture()
+    if not stateKept() then
+        return nil
+    end
+    if regsOnAt ~= regsVersion then
+        local on = {}
+        for id, reg in next, hostedRegs do
+            if reg.on then
+                on[id] = true
+            end
+        end
+        regsOnSet, regsOnAt = on, regsVersion
+    end
+    local det = rawget(_G, "Determinism")
+    local listed = nil
+    if det ~= nil and type(det.orderedCapture) == "function" then
+        local ok, l = pcall(det.orderedCapture)
+        listed = ok and l or nil
+    end
+    local cap = { on = regsOnSet, listed = listed }
+    regCaptures[cap] = true
+    sweepRegs()
+    return cap
+end
+
+--- A save no load will go back to now (rollback.lua, releaseAll): what it had open no
+--- longer keeps a shut registration from being cleared for good. (Without this, the
+--- garbage collector lets it go in its own time: the set is weak.)
+--- @param cap table?
+function module.callbacksRelease(cap)
+    if type(cap) == "table" and regCaptures[cap] then
+        regCaptures[cap] = nil
+        sweepRegs()
+    end
+end
+
+--- After a load: every registration the save had open, open; every other shut.
+--- @param cap table?
+function module.callbacksRestore(cap)
+    if type(cap) ~= "table" or type(cap.on) ~= "table" then
+        return
+    end
+    local on = cap.on
+    for id, reg in next, hostedRegs do
+        local should = on[id] == true
+        if reg.on ~= should then
+            setReg(reg, should)
+            if should then
+                module.regStats.loadOpened = module.regStats.loadOpened + 1
+            else
+                module.regStats.loadShut = module.regStats.loadShut + 1
+            end
+        end
+    end
+    local det = rawget(_G, "Determinism")
+    if cap.listed ~= nil and det ~= nil and type(det.orderedRestore) == "function" then
+        det.orderedRestore(cap.listed)
+    end
+    sweepRegs()
+end
+
+--- Is this registration of the mod's shut (cleared, while a load may want it back)?
+--- @param id any
+--- @return boolean
+function module.regShut(id)
+    local reg = hostedRegs[id]
+    return reg ~= nil and not reg.on
+end
+
+--- How many registrations the ledger has, and how many are shut (the tests', the report's).
+--- @return integer all, integer shut
+function module.regCounts()
+    local n = 0
+    for _ in next, hostedRegs do
+        n = n + 1
+    end
+    return n, regsOff
+end
+
+--- Where a hosted mod's Lua state is reached from (hostedState.lua): each live
+--- sandbox's pack, the sandbox and the modules it required, and the mod's own
+--- function behind every registration of ours.
+--- @return table # { packs = string[], values = any[] }
+function module.stateRoots()
+    local packs, values = {}, {}
+    for env, packDir in next, liveEnvs do
+        packs[#packs + 1] = packDir
+        values[#values + 1] = env
+        local loaded = module.importedBy ~= nil and module.importedBy[env] or nil
+        if type(loaded) == "table" then
+            for _, slot in next, loaded do
+                local v = type(slot) == "table" and rawget(slot, "value") or nil
+                if type(v) == "table" or type(v) == "function" then
+                    values[#values + 1] = v
+                end
+            end
+        end
+    end
+    for fn in next, hostedFns do
+        values[#values + 1] = fn
+    end
+    return { packs = packs, values = values }
+end
+
+-- ------------------------------------------------- the start of the game that a hosted mod has missed
+--
+-- A mod that Playlunky runs by itself is there from the start and hears of every screen: the logo, the intro, the prologue, the
+-- title, the menu. We are what Playlunky calls an unsafe mod, which is off at every start of the game until the player ticks it, in
+-- the main menu. So a hosted mod's callback for ON.LOGO never ran, whether there was a room or not.
+--
+-- The logo is the first screen of all, and there is nothing on it but the picture. So all that a mod can do there is to set itself
+-- up. HDmod says there that Olmec stays in his first phase (`force_olmec_phase_0`), once for as long as the game runs. By itself the
+-- game has him go into the second one below a height of 100, and HDmod's level has him at 99.5. So he was in it from the first moment
+-- on (28 December 2026). The same went for the camera in its camp, and for the characters that are known to be unlocked.
+--
+-- So each of them hears of the logo as it comes in: once, and where it would have been, which is after the callbacks for ON.LOAD and
+-- before those for the menu. The engine runs both in the update in which we start, one right after the other.
+--
+-- * Whatever is said there about where the game goes next does not count. A mod that skips the intro would take the player out of
+--   the main menu.
+-- * The other three screens are scenes. What a mod does there it does to what is on the screen, and that is gone. The log says who
+--   has something for them.
+-- * If the logo is still on the screen, it is the engine's to tell them.
+
+local logo = {
+    list = {},    -- the hosted mods' callbacks for it, in the order in which they were registered
+    loads = 0,    -- how many of theirs for ON.LOAD have not run yet
+    over = false, -- it has been told
+    now = nil,    -- the one that is being told
+    missed = {},  -- { mod, name of the event, how many, event }: what they have for the other three
+}
+
+-- Where the game goes next, as the engine's own `warp` and the scripts that skip the intro say it.
+local GOING = { "screen_next", "world_next", "level_next", "theme_next", "world_start", "level_start", "theme_start", "quest_flags",
+    "win_state", "loading", "pause", "fade_timer", "fade_length", "fade_delay" }
+
+--- A hosted mod's callback for the logo is about to be registered.
+--- @param mod string
+--- @param fn function # what the engine is to get
+--- @return function # ...and does get: if it runs that itself, nobody has to tell them
+--- @return table entry # its `id`, `owned` and `reg` come later
+function logo.note(mod, fn)
+    local entry = { mod = mod, run = fn }
+    if logo.over then
+        return fn, entry
+    end
+    logo.list[#logo.list + 1] = entry
+    return function(...)
+        entry.heard = true
+        return fn(...)
+    end, entry
+end
+
+--- One for another screen that is over.
+--- @param mod string
+--- @param event any
+function logo.noteEarly(mod, event)
+    for _, early in ipairs(EARLY) do
+        if event ~= nil and event == early.event then
+            for _, one in ipairs(logo.missed) do
+                if one.mod == mod and one.name == early.name then
+                    one.count = one.count + 1
+                    return
+                end
+            end
+            logo.missed[#logo.missed + 1] = { mod = mod, name = early.name, count = 1, event = event }
+        end
+    end
+end
+
+--- A hosted mod's callback for ON.LOAD. The engine runs each of them once. The last of them is followed by the logo.
+--- @param fn function
+--- @return function
+function logo.after(fn)
+    if logo.over then
+        return fn
+    end
+    logo.loads = logo.loads + 1
+    local first = true
+    return function(...)
+        if not first then
+            return fn(...)
+        end
+        first = false
+        local got = table.pack(pcall(fn, ...))
+        logo.loads = logo.loads - 1
+        if logo.loads <= 0 then
+            module.hearTheLogo()
+        end
+        if not got[1] then
+            error(got[2], 0)
+        end
+        return table.unpack(got, 2, got.n)
+    end
+end
+
+--- Is this bare clear_callback() made by the one that is being told? For the engine another callback is running.
+--- @return integer? id
+function logo.clearsItself()
+    local one = logo.now
+    if one ~= nil and one.reg == runningReg and regOwnClear() then
+        return one.id
+    end
+    return nil
+end
+
+--- What it says in the log, one part for each mod.
+--- @param list table[] # { mod, count, name }
+--- @return string
+local function perMod(list)
+    local mods, order = {}, {}
+    for _, one in ipairs(list) do
+        if mods[one.mod] == nil then
+            mods[one.mod] = {}
+            order[#order + 1] = one.mod
+        end
+        table.insert(mods[one.mod], one.name ~= nil and one.count .. " for " .. one.name or tostring(one.count))
+    end
+    for i, mod in ipairs(order) do
+        order[i] = mod .. ": " .. table.concat(mods[mod], ", ")
+    end
+    return table.concat(order, " | ")
+end
+
+--- Tell the hosted mods of the logo, those that have not heard of it. Once.
+function module.hearTheLogo()
+    local got, game = pcall(get_local_state)
+    if logo.over or got and game ~= nil and game.screen == ON_LOGO then
+        return
+    end
+    local list, told, going = logo.list, {}, {}
+    logo.over, logo.list = true, {}
+    for _, name in ipairs(GOING) do
+        pcall(function() going[name] = game[name] end)
+    end
+    for _, one in ipairs(list) do
+        -- (not one that has been cleared since, nor one of a mod that has stopped with an error)
+        local there = one.id == nil or one.owned == nil or one.owned[one.id] == true
+        if there and not one.heard and module.faults[one.mod] == nil then
+            one.heard, logo.now = true, one
+            local ok, err = pcall(regBoundary, one.run)
+            logo.now = nil
+            if not ok then
+                errorf("mod host: %s raised an error in its callback for ON.LOGO: %s", one.mod, tostring(err))
+            end
+            if told[#told] ~= nil and told[#told].mod == one.mod then
+                told[#told].count = told[#told].count + 1
+            else
+                told[#told + 1] = { mod = one.mod, count = 1 }
+            end
+        end
+    end
+    local back = {}
+    for _, name in ipairs(GOING) do
+        pcall(function()
+            if going[name] ~= nil and game[name] ~= going[name] then
+                game[name] = going[name]
+                back[#back + 1] = name
+            end
+        end)
+    end
+    -- (the one that is there now, and those to come, are the engine's to tell them)
+    local past, screen = {}, got and game ~= nil and tonumber(game.screen) or math.huge
+    for _, one in ipairs(logo.missed) do
+        past[#past + 1] = one.event < screen and one or nil
+    end
+    if DesyncLog ~= nil and DesyncLog.earlyEvent ~= nil then
+        if #told > 0 then
+            DesyncLog.earlyEvent("mod host: we start when the game's first screen is over. What the mods do there (ON.LOGO) is done now: %s", perMod(told))
+        end
+        if #back > 0 then
+            DesyncLog.earlyEvent("mod host: ...and the game stays where it is, though one of them has said otherwise (%s)", table.concat(back, ", "))
+        end
+        if #past > 0 then
+            DesyncLog.earlyEvent("mod host: these have something for screens that are over as well. That is not done: %s", perMod(past))
+        end
+    end
+end
+
+--- Every ticked mod is in (main.lua), and this is still the update in which we start.
+function module.missedStart()
+    if logo.loads <= 0 then
+        module.hearTheLogo()
+    end
+    -- One that waits for its save hears of it right after that. This is for whoever has cleared that callback before it ran, and for a
+    -- start that is so early that the logo is still there.
+    local frames = 0
+    if not logo.over and ON ~= nil and ON.GUIFRAME ~= nil then
+        set_callback(function()
+            frames = frames + 1
+            if not logo.over and frames > 2 then
+                module.hearTheLogo()
+            end
+        end, ON.GUIFRAME)
     end
 end
 
@@ -1210,10 +2906,24 @@ function module.newSandbox(report, opts)
 
     -- Deliberately NOT a copy of _G. The mod gets its own table and reads what it
     -- does not define from the engine, so nothing it assigns can shadow ours.
+    --
+    -- rawget first, then an ordinary read. Until Playlunky's update of November 2026
+    -- everything the engine gives a script was a field of the script's environment,
+    -- and rawget found it. Since then `state` and `prng` are no fields: the
+    -- environment has a metatable whose __index answers those two names, with the
+    -- current heap's, afresh on every read (Overlunky's populate_lua_env: "make global
+    -- state and prng always use local versions of the data"). rawget asks no
+    -- metatable, so every hosted mod read nil for both, and 2.5 stopped at its first
+    -- `state.` on every machine. The second read is what a script not hosted here
+    -- does, and nothing of it is kept: the engine is asked again on every read, which
+    -- is the point of its change. On an older Playlunky it finds what rawget found.
     local seen = {}
     setmetatable(env, {
         __index = function(_, key)
             local v = rawget(_G, key)
+            if v == nil then
+                v = _G[key]
+            end
             if v == nil and not seen[key] then
                 seen[key] = true
                 report.missing[#report.missing + 1] = tostring(key)
@@ -1264,7 +2974,14 @@ function module.newSandbox(report, opts)
     -- `clear_callback()` with no id is passed straight through: it means "clear the
     -- callback currently running", and the only callbacks running the mod's code are
     -- the mod's own.
-    local owned = {}
+    local owned = {} -- id -> true: the mod's; false: it was, and is cleared
+    if not inert then
+        -- a live sandbox: its mod's Lua state is kept across loads (stateRoots)
+        liveEnvs[env] = tostring(opts.packDir or "?")
+        if realClear == nil then
+            realClear = rawget(_G, "clear_callback")
+        end
+    end
 
     -- A callback the engine cannot call is accepted at registration and fails every
     -- time it fires, as `attempt to call a number value` with an empty stack -- the
@@ -1281,7 +2998,17 @@ function module.newSandbox(report, opts)
     -- the determinism layer is in force, so mo_nodeterminism.on still runs the mod
     -- on the raw engine.
     local lockstepAware = opts.determinism ~= false and not module.determinismDisabled()
-    local rawGlobalInterval = rawget(_G, "set_global_interval")
+    -- ...and whether a level timer the mod sets now is ours: in a room, where a
+    -- rollback can happen (see "hosted timers"). Asked when it is set; `active` is
+    -- installed below, before the mod's code runs.
+    local function timersInRoom()
+        local active = opts.active
+        if type(active) ~= "function" then
+            return false
+        end
+        local ok, inRoom = pcall(active)
+        return ok and inRoom == true
+    end
 
     for _, name in ipairs(REGISTRATION_APIS) do
         if inert then
@@ -1326,16 +3053,19 @@ function module.newSandbox(report, opts)
             -- log, nothing a pcall of ours can see. It costs nothing to hand over
             -- an empty string instead, and the option reads identically.
             local isOption = name:sub(1, 16) == "register_option_"
+            local keepSounds = name == "set_vanilla_sound_callback" and module.keepsSounds()
             if type(real) == "function" then
                 env[name] = function(...)
                     local event = select(2, ...)
-                    report.callbacks[#report.callbacks + 1] = {
-                        api = name,
-                        -- not the callback itself, where that is what comes second (a
-                        -- console command, a render-screen or instagib hook): this list
-                        -- runs from boot and must not keep every one of them alive
-                        event = type(event) ~= "function" and event or nil,
-                    }
+                    if not report.loaded then -- (for `summarize`. A mod may set a timer in every frame of a level: dev135)
+                        report.callbacks[#report.callbacks + 1] = {
+                            api = name,
+                            -- not the callback itself, where that is what comes second (a
+                            -- console command, a render-screen or instagib hook): this list
+                            -- must not keep every one of them alive
+                            event = type(event) ~= "function" and event or nil,
+                        }
+                    end
                     tally[name] = (tally[name] or 0) + 1
                     -- named before the call, not after: if this is what kills the
                     -- process, the trace has to already say so
@@ -1373,45 +3103,101 @@ function module.newSandbox(report, opts)
                     -- OUR state, this is an ordinary Lua function we hold a
                     -- reference to -- which is what makes reloading its save
                     -- data mid-session possible at all (see reloadSaveData).
-                    if name == "set_callback" and type(first) == "function"
-                        and ON_LOAD ~= nil and select(2, ...) == ON_LOAD then
-                        module.loadHandlers[#module.loadHandlers + 1] = first
+                    local saves = name == "set_callback" and type(first) == "function"
+                        and event ~= nil and (event == ON_LOAD or event == ON_SAVE)
+                    if saves then
+                        local handlers = event == ON_LOAD and module.loadHandlers or module.saveHandlers
+                        handlers[#handlers + 1] = { mod = opts.packDir, fn = first }
+                    end
+                    -- the pages that a mod gives the journal are fitted into what the game has built (see "a mod's own pages in the
+                    -- journal"), with or without the wrapper
+                    local givesPages = name == "set_callback" and journal.isPages(event) and callableValue(first)
+                    -- (dev137) ...and what a mod does as the game starts is done although we come later
+                    local forLogo = name == "set_callback" and ON_LOGO ~= nil and event == ON_LOGO and callableValue(first)
+                    local missed = nil
+                    if name == "set_callback" and not report.loaded then
+                        logo.noteEarly(tostring(opts.packDir or "the hosted mod"), event)
                     end
                     local id
-                    if hostedWrap ~= nil and cbAt ~= nil and cbAt > 1 and type(cb) == "function" then
+                    if keepSounds and callableValue(cb) then
+                        noteHostedFn(cb)
+                        id = module.keepSound(cb)
+                    elseif hostedWrap ~= nil and cbAt ~= nil and cbAt > 1 and type(cb) == "function" then
                         -- the callback is not the first argument: put the wrapped one
                         -- back where it came from, everything else untouched. Labelled
                         -- with what comes first -- the sound, the command, the screen,
                         -- the player -- which is what tells two of them apart.
+                        noteHostedFn(cb)
                         local args = table.pack(...)
-                        args[cbAt] = hostedWrap(cb, name .. " " .. textOf(first),
+                        local wrapped = hostedWrap(cb, name .. " " .. textOf(first),
                             OFF_THREAD[name] == true)
+                        if OFF_THREAD[name] ~= true then
+                            -- not in the ledger, but known to be running (shutRunningReg)
+                            wrapped = gated(false, wrapped)
+                        end
+                        args[cbAt] = wrapped
                         id = real(table.unpack(args, 1, args.n))
                     elseif hostedWrap ~= nil and type(first) == "function" then
+                        noteHostedFn(first)
                         local fn = hostedWrap(first, registrationLabel(name, event))
-                        if lockstepAware and HELD_PROOF_TIMERS[name] and type(event) == "number"
-                            and type(rawGlobalInterval) == "function" then
-                            -- counted in the frames the world moved (heldProofTimer)
-                            -- polled each frame the counter moves; a timer of no
-                            -- frames at all on every update, as the engine runs one
-                            id = rawGlobalInterval(
-                                heldProofTimer(fn, event, name == "set_global_timeout"),
-                                event <= 0 and 0 or 1)
-                        else
+                        if lockstepAware and HOSTED_TIMER_APIS[name] ~= nil then
+                            -- ours, not the engine's (see "hosted timers"); nil when
+                            -- it is the engine's to keep after all
+                            id = hostTimer(name, fn, event, timersInRoom)
+                        end
+                        if id == nil then
                             if lockstepAware and name == "set_callback" then
                                 fn = gateFirstFor(fn, event)
+                            end
+                            if name == "set_callback" and event ~= nil
+                                and event == ON_USER_DATA then
+                                fn = notForARestoredUserData(fn)
+                            elseif saves then
+                                fn = withOwnSave(fn, event, opts.packDir)
+                                if event == ON_LOAD then
+                                    fn = logo.after(fn)
+                                end
+                            elseif givesPages then
+                                fn = journal.fitted(fn, tostring(opts.packDir or "the hosted mod"))
+                            end
+                            -- through a gate of ours, which a load opens and shuts (see
+                            -- "hosted registrations across a load")
+                            local reg = LEDGER_APIS[name] and { on = true, api = name, owned = owned }
+                                or false
+                            fn = gated(reg, fn)
+                            if forLogo then
+                                fn, missed = logo.note(tostring(opts.packDir or "the hosted mod"), fn)
+                                missed.reg = reg
                             end
                             -- every argument after the callback, as before: the spawn
                             -- hooks take a mask and any number of entity types
                             id = real(fn, select(2, ...))
+                            if reg and type(id) == "number" then
+                                ledgerAdd(reg, id)
+                            end
+                            if name == "set_post_entity_spawn" and type(id) == "number" then
+                                pcall(watchSpawns, id, select(3, ...))
+                            end
                         end
                     elseif isOption then
                         id = real(withOptionStrings(...))
+                    elseif saves then -- (the wrapper is off)
+                        local fn = withOwnSave(first, event, opts.packDir)
+                        id = real(event == ON_LOAD and logo.after(fn) or fn, select(2, ...))
+                    elseif forLogo then -- (likewise)
+                        local fn = nil
+                        fn, missed = logo.note(tostring(opts.packDir or "the hosted mod"), first)
+                        id = real(fn, select(2, ...))
+                    elseif givesPages then -- (the wrapper is off, or it is a table that can be called)
+                        id = real(journal.fitted(first, tostring(opts.packDir or "the hosted mod")), select(2, ...))
                     else
                         id = real(...)
                     end
                     if type(id) == "number" and not NOT_A_CALLBACK_ID[name] then
                         owned[id] = true
+                    end
+                    if missed ~= nil then
+                        missed.id, missed.owned = id, owned
                     end
                     return id
                 end
@@ -1430,6 +3216,9 @@ function module.newSandbox(report, opts)
                 if type(id) == "number" and id <= 0 then
                     return nil
                 end
+                if id == nil and name == "clear_callback" then
+                    id = logo.clearsItself() -- (or nil, as before)
+                end
                 if id == nil then
                     -- "clear whichever callback is running right now". The comment
                     -- that used to sit here said "which is the mod's". That was true
@@ -1442,6 +3231,21 @@ function module.newSandbox(report, opts)
                     --
                     -- Inside the mod's own callbacks our depth is zero (see
                     -- Callbacks.hosted), so the mod's own bare clears are unaffected.
+                    -- ...inside one of the entity hooks we watch (entityHooks.lua): the
+                    -- engine's current callback is that hook whatever is on our stack --
+                    -- in a replay every hook runs inside our tail, where the depth check
+                    -- below refused what the first play let through (dev102)
+                    local eh = rawget(_G, "EntityHooks")
+                    if name == "clear_callback" and eh ~= nil and eh.installed
+                        and type(eh.clearRunning) == "function" and eh.clearRunning() then
+                        return real()
+                    end
+                    -- ...inside one of the mod's timers, which the engine does not
+                    -- run: our dispatcher is its "current callback" (see "hosted
+                    -- timers"), and the timer is what the mod means
+                    if name == "clear_callback" and module.clearRunningTimer() then
+                        return nil
+                    end
                     if Callbacks ~= nil and Callbacks.depth() > 0 then
                         refusedBare = refusedBare + 1
                         report.refusedBare = (report.refusedBare or 0) + 1
@@ -1452,18 +3256,50 @@ function module.newSandbox(report, opts)
                         end
                         return nil
                     end
+                    -- ...inside one of its gated callbacks, by that callback: shut while
+                    -- a load may still want it (see "hosted registrations across a load"),
+                    -- else out of the ledger and the engine's to clear, as always
+                    if name == "clear_callback" and shutRunningReg() == true then
+                        return nil
+                    end
                     return real()
                 end
+                if owned[id] and name == "clear_callback" and forgetHostedTimer(id) then
+                    return nil -- one of its timers, which the engine never had. It stays the mod's: a load can bring it back
+                end
                 if owned[id] then
-                    owned[id] = nil
+                    local reg = hostedRegs[id]
+                    if reg ~= nil then
+                        if name == "clear_callback" and shutReg(reg) then
+                            return nil -- shut, and the engine keeps it while a load may want it
+                        end
+                        ledgerDrop(reg)
+                    else
+                        dropOrderedId(id) -- not in the ledger (the wrapper off): gone all the same
+                    end
+                    owned[id] = false
+                    module.spawnWatch[id] = nil
+                    if name == "clear_vanilla_sound_callback" and module.keptSounds.held[id] ~= nil then
+                        module.keptSounds.held[id] = nil
+                        return nil -- kept from the engine
+                    end
                     return real(id, ...)
                 end
+                if owned[id] == false then
+                    return nil -- cleared already: the engine does nothing for that either
+                end
                 report.refused = (report.refused or 0) + 1
-                if report.refused == 1 then
+                if report.refused == 1 and DesyncLog ~= nil and DesyncLog.earlyEvent ~= nil then
                     -- once: a mod that tears down on every floor would say this
-                    -- hundreds of times, and the first one is the informative one
-                    errorf("mod host: refused a request to clear callback %s, which "
-                        .. "the hosted mod did not register", tostring(id))
+                    -- hundreds of times, and the first one is the informative one. In the
+                    -- log alone: nothing of the mod's or of ours is lost by it, and room
+                    -- SDKY's players had it on their screens as an error (dev121)
+                    local dbg = rawget(_G, "debug")
+                    local info = type(dbg) == "table" and type(dbg.getinfo) == "function"
+                        and dbg.getinfo(2, "Sl") or {}
+                    DesyncLog.earlyEvent("mod host: left callback %s alone, which the hosted mod asked to"
+                        .. " clear and did not register through us (%s:%s)", tostring(id),
+                        tostring(info.short_src or "?"), tostring(info.currentline or "?"))
                 end
                 return nil
             end
@@ -1520,6 +3356,24 @@ function module.newSandbox(report, opts)
                 and texturePath:match("^%a:") == nil then
                 local probe = io.open(PackPath(texturePath), "rb")
                 if probe == nil then
+                    -- (dev135) One that the mod keeps anywhere else: packSetup.lua, "pictures from anywhere". Only the game is
+                    -- told where it is. The mod's definition stays as the mod has written it.
+                    local place, why = nil, nil
+                    if PackSetup ~= nil and PackSetup.picture ~= nil then
+                        place, why = PackSetup.picture(opts.packDir, texturePath)
+                    end
+                    if place ~= nil then
+                        tdef.texture_path = place
+                        local ok, texture = pcall(realDefineTexture, tdef, ...)
+                        tdef.texture_path = texturePath
+                        if not ok then
+                            error(texture, 0)
+                        end
+                        return texture
+                    elseif why ~= nil then
+                        report.unusableTextures[#report.unusableTextures + 1] = texturePath .. " (" .. why .. ")"
+                        return -1
+                    end
                     report.missingTextures[#report.missingTextures + 1] = texturePath
                     if #report.missingTextures == 1 then
                         errorf("mod host: %s asked for the texture %s, which is not"
@@ -1537,142 +3391,41 @@ function module.newSandbox(report, opts)
         end
     end
 
-    -- `show_journal`, so the journal workaround knows which page is being opened.
+    -- `show_journal`, so that it is known which page is being opened when a mod's pages are fitted into the game's list, and
+    -- the game gets its own number for it.
     --
     -- Overlunky's show_journal (src/game_api/screen.cpp) ends with
     --     journal_ui->current_page = page; journal_ui->flipping_to_page = page;
-    -- and NO check against how many pages the chapter actually has. The workaround
-    -- clamps hdmod's story chapter to the engine's 8 pages, so when hdmod's tutorial
-    -- opened page 10 on entering level 2 the engine indexed past the end of an
-    -- 8-entry vector and the game died. Level 1 survived only because it opens at 6.
-    --
-    -- The page is set AFTER the chapter has loaded, so the chapter callback cannot
-    -- read it from the journal. Recording it here, around the real call, is the only
-    -- way the override can know it. Restored rather than cleared, so a show_journal
-    -- issued from inside another one (hdmod does this from its chapter-0 hook) does
-    -- not erase the outer call's page.
+    -- and NO check against how many pages the chapter actually has: one that is not there closes the game. That is AFTER the
+    -- chapter has loaded, so its callback cannot read the page from the journal. Restored rather than cleared, so a
+    -- show_journal from inside another one's callback does not erase the outer call's page.
     local realShowJournal = rawget(_G, "show_journal")
     if not inert and type(realShowJournal) == "function" then
         env.show_journal = function(chapter, page, ...)
-            local outer = module.pendingJournalOpen
-            local mine = { chapter = chapter, page = page }
-            module.pendingJournalOpen = mine
+            local outer, before = module.pendingJournalOpen, journal.state()
+            module.pendingJournalOpen = { chapter = chapter, page = page }
             local ok, err = pcall(realShowJournal, chapter, page, ...)
             module.pendingJournalOpen = outer
-            if ok then
-                -- If THIS call's chapter load windowed the list, the real
-                -- show_journal has just written the FULL story page into
-                -- current_page/flipping_to_page -- an index past the 8 the engine
-                -- holds. Correct it to the window position now, still inside the
-                -- mod's Lua callback, before the engine runs another frame and reads
-                -- it. `token` makes sure a stale window from an earlier call can
-                -- never move this one.
-                local w = module.journalWindow
-                local target = tonumber(page)
-                if w ~= nil and w.token == mine and target ~= nil and target > 0 then
-                    pcall(function()
-                        local ui = JournalUI()
-                        if ui ~= nil and tonumber(ui.chapter_shown) == w.chapter then
-                            ui.current_page = target - w.offset
-                            ui.flipping_to_page = target - w.offset
-                        end
-                    end)
-                end
-            end
             if not ok then
                 error(err, 0)
             end
+            journal.opened(chapter, page)
+            journal.openedByMod(before, chapter)
+        end
+    end
+    local realToggleJournal = rawget(_G, "toggle_journal")
+    if not inert and type(realToggleJournal) == "function" then
+        env.toggle_journal = function(...)
+            local before = journal.state()
+            realToggleJournal(...)
+            journal.openedByMod(before)
         end
     end
 
-    -- ...and the mod's view of the journal, so a WINDOW is invisible to it.
-    --
-    -- hdmod's story lock reads `game_manager.journal_ui.flipping_to_page` and
-    -- compares it with `page_start + 1`, `page_start + page_count - 1` and its key
-    -- animation's page -- all in full story numbering. With a window in force the
-    -- engine's value is the window position, so it is handed back with the window's
-    -- offset added and the lock logic works unchanged.
-    --
-    -- Audited against hdmod before writing this: it never calls a method on
-    -- game_manager or journal_ui (so the proxy can never be passed as `self`), never
-    -- passes either to a function, and never WRITES a page field. Everything except
-    -- the two page fields, and everything at all while no window is in force, is the
-    -- real value. Only installed with the journal workaround on, so without the flag
-    -- the mod sees exactly what it always did.
-    if not inert and flagPresent("mo_nojournalpages.on") then
-        local PAGE_FIELDS = { current_page = true, flipping_to_page = true }
-        local function realGameManager()
-            return rawget(_G, "game_manager")
-        end
-        --- @param ui any
-        --- @return table?
-        local function activeWindow(ui)
-            local w = module.journalWindow
-            if w == nil then
-                return nil
-            end
-            local open, shown = false, nil
-            pcall(function()
-                open = ui.state ~= 0 -- JOURNALUI_STATE.INVISIBLE
-                shown = tonumber(ui.chapter_shown)
-            end)
-            if open and shown == w.chapter then
-                return w
-            end
-            return nil
-        end
-        local journalProxy = setmetatable({}, {
-            __index = function(_, key)
-                local gm = realGameManager()
-                if gm == nil then
-                    return nil
-                end
-                local ui = gm.journal_ui
-                if ui == nil then
-                    return nil
-                end
-                local value = ui[key]
-                if PAGE_FIELDS[key] and type(value) == "number" then
-                    local w = activeWindow(ui)
-                    if w ~= nil then
-                        return value + w.offset
-                    end
-                end
-                return value
-            end,
-            __newindex = function(_, key, value)
-                local gm = realGameManager()
-                if gm == nil or gm.journal_ui == nil then
-                    return
-                end
-                local ui = gm.journal_ui
-                if PAGE_FIELDS[key] and type(value) == "number" then
-                    local w = activeWindow(ui)
-                    if w ~= nil then
-                        value = value - w.offset
-                    end
-                end
-                ui[key] = value
-            end,
-        })
-        env.game_manager = setmetatable({}, {
-            __index = function(_, key)
-                if key == "journal_ui" then
-                    return journalProxy
-                end
-                local gm = realGameManager()
-                if gm == nil then
-                    return nil
-                end
-                return gm[key]
-            end,
-            __newindex = function(_, key, value)
-                local gm = realGameManager()
-                if gm ~= nil then
-                    gm[key] = value
-                end
-            end,
-        })
+    -- ...and the mod's view of the journal, so that it reads and writes the page numbers of its own list. Everything else in it is the
+    -- game's own. What hosted mods do with `game_manager` is to read and write its fields: it has no functions, and none takes it.
+    if not inert and journal.manager() ~= nil then
+        env.game_manager = journal.managerForMod()
     end
 
     -- Determinism goes on LAST of the built-ins, so it chains the host's own
@@ -1699,7 +3452,13 @@ function module.newSandbox(report, opts)
         if opts.active == nil then
             opts.active = function()
                 local net = rawget(_G, "Network")
-                return net ~= nil and net.isInRun ~= nil and net.isInRun() == true
+                if net ~= nil and net.isInRun ~= nil and net.isInRun() == true then
+                    return true
+                end
+                -- ...and through a rollback self-test trip, so that alone the mod runs
+                -- as it would in a room, which is what the test is about (rollback.lua)
+                local rb = rawget(_G, "Rollback")
+                return rb ~= nil and rb.roomLike == true
             end
         end
         report.determinism = Determinism.install(env, opts)
@@ -1730,6 +3489,9 @@ function module.ourBlockIn(source)
 end
 
 -- -------------------------------------------------------------- the import path
+
+--- What `require` hands out by its name instead of looking for a file, as the engine's does.
+local LIBRARIES = { io = true, os = true, math = true, string = true, table = true, coroutine = true, package = true }
 
 --- Each sandbox's module cache (installImports), for module.loadedModuleValue.
 module.importedBy = setmetatable({}, { __mode = "k" })
@@ -1765,10 +3527,31 @@ local function installImports(env, packDir, report, sources)
     local loaded = {}   -- resolved FILE PATH -> { value }, not module name
     module.importedBy[env] = loaded
     local dirStack = {} -- directories of the modules currently being loaded
-    local absent = {}   -- module names with no file, so the disk is scanned once
+    local found = {}    -- the folder that asks, then the module's name -> its file. false: none, so the disk is scanned once
+    local root = "Mods/Packs/" .. packDir
     sources = sources or {}
 
-    --- Where a module name might live, best guess first.
+    --- The folder of the file that asks: that of the first function up the stack which is the mod's own. The engine
+    --- looks in the same way, so a `require` in a callback long after the start finds what is next to it too (dev135).
+    --- @return string
+    local function askingDir()
+        local dbg = rawget(_G, "debug")
+        if type(dbg) == "table" and type(dbg.getinfo) == "function" then
+            local from = "@" .. root .. "/"
+            for level = 3, 60 do
+                local info = dbg.getinfo(level, "S")
+                if info == nil then
+                    break
+                end
+                if info.source:sub(1, #from) == from then
+                    return info.source:match("^@(.*)/[^/]*$")
+                end
+            end
+        end
+        return dirStack[#dirStack] or root
+    end
+
+    --- Where a module name might live, in the engine's order (Overlunky's lua_require.cpp).
     ---
     --- A pack-root path is the documented shape and covers almost everything. But a
     --- module may also name a sibling: hdmod's `lib/journal/hdmod_journal.lua` does
@@ -1777,14 +3560,29 @@ local function installImports(env, packDir, report, sources)
     --- the pack root failed the first spelling, which took the whole host down after
     --- six modules -- and hdmod's options never registered, so its own options GUI
     --- then indexed a nil and threw every frame.
+    ---
+    --- A folder stands for the `init.lua` in it, a `.lua` at the end of the name is left out, and a colon is a dot in a
+    --- folder's name (dev135). An unsafe script finds what is in the game's folder as well.
     --- @param key string
+    --- @param dir string
     --- @return string[]
-    local function candidatePaths(key)
-        local rel = key:gsub("%.", "/") .. ".lua"
-        local list = { "Mods/Packs/" .. packDir .. "/" .. rel }
-        local dir = dirStack[#dirStack]
-        if dir ~= nil and dir ~= "" then
-            list[#list + 1] = dir .. "/" .. rel
+    local function candidatePaths(key, dir)
+        local rel, list = key, {}
+        if rel:sub(-4) == ".lua" or rel:sub(-4) == ".dll" then
+            rel = rel:sub(1, -5)
+        end
+        rel = rel:gsub("%.", "/"):gsub(":", ".")
+        local function add(base)
+            list[#list + 1] = base .. rel .. ".lua"
+            list[#list + 1] = base .. rel .. "/init.lua"
+        end
+        if dir ~= root then
+            add(dir .. "/")
+        end
+        add(root .. "/")
+        local meta = rawget(env, "meta")
+        if type(meta) == "table" and meta.unsafe == true then
+            add("")
         end
         return list
     end
@@ -1800,15 +3598,26 @@ local function installImports(env, packDir, report, sources)
         local src, path = sources[key], nil
         if src ~= nil then
             path = module.resolve(packDir, key)
-        elseif absent[key] then
-            return nil
+        elseif LIBRARIES[key] then
+            return env[key]
         else
-            local tried = {}
-            for _, candidate in ipairs(candidatePaths(key)) do
-                tried[#tried + 1] = candidate
+            local dir = askingDir()
+            local known = found[dir]
+            if known == nil then
+                known = {}
+                found[dir] = known
+            end
+            if known[key] == false then
+                return nil
+            end
+            if known[key] ~= nil and loaded[known[key]] ~= nil then
+                return loaded[known[key]].value
+            end
+            for _, candidate in ipairs(candidatePaths(key, dir)) do
                 local body = readFile(candidate)
                 if body ~= nil then
                     src, path = body, candidate
+                    known[key] = candidate
                     break
                 end
             end
@@ -1826,8 +3635,14 @@ local function installImports(env, packDir, report, sources)
                 --
                 -- A module that EXISTS and then fails to compile or throws is still
                 -- an error. Only "there is no such file" is tolerated.
-                absent[key] = true
-                report.missingModules[#report.missingModules + 1] = key
+                known[key] = false
+                local named = false
+                for _, name in ipairs(report.missingModules) do
+                    named = named or name == key
+                end
+                if not named then
+                    report.missingModules[#report.missingModules + 1] = key
+                end
                 return nil
             end
         end
@@ -1864,6 +3679,11 @@ local function installImports(env, packDir, report, sources)
             loaded[path] = nil -- a module that threw is not a loaded module
             error(value, 0)
         end
+        if value == nil then
+            -- A file that returns nothing gives `true`, by Lua's own rule. Until dev134 it was nil here, and that is what a file
+            -- that is not there gives. A mod that looks took each of its own files for missing and stopped at the first one.
+            value = true
+        end
         loaded[path] = { value = value }
         return value
     end
@@ -1887,6 +3707,198 @@ local function installImports(env, packDir, report, sources)
     end
 end
 
+-- ------------------------------------------------------------- the mod's own files
+--
+-- The engine looks for a script's files in the pack of the script that asks, and for everything that is hosted here that is ours.
+-- So `io.open_mod("main.lua")` found our main.lua, and a sound that is not in one of the folders which packSetup.lua brings here was
+-- not found at all. Since dev135 a mod finds its own files, wherever it keeps them.
+--
+-- Only `define_texture` cannot be helped like that: the game gets what Playlunky has made of a picture for OUR pack. See
+-- packSetup.lua, "pictures from anywhere".
+
+--- What opens a file by its path...
+local OPENS = { "create_sound", "load_bank", "create_fmod_guid_map", "create_image", "create_image_crop", "get_image_size" }
+--- ...and what asks for one that was opened before, by the same path.
+local FINDS = { "get_sound", "get_bank" }
+
+--- @param env table
+--- @param packDir string
+local function installFiles(env, packDir)
+    local root, data = "Mods/Packs/" .. packDir .. "/", "Mods/Data/" .. packDir .. "/"
+    local beside = "../" .. packDir .. "/" -- the same from our own folder, for what only the engine can do
+    local engine = { io = rawget(_G, "io"), os = rawget(_G, "os") }
+
+    local function isThere(path)
+        local file = io.open(path, "rb")
+        if file == nil then
+            return false
+        end
+        file:close()
+        return true
+    end
+
+    --- @param name string
+    --- @param make fun(real: function): function
+    local function wrap(name, make)
+        local real = rawget(_G, name)
+        if type(real) == "function" and rawget(env, name) == nil then
+            env[name] = make(real)
+        end
+    end
+
+    -- What is in our folder is taken from there, as before: what packSetup.lua has brought.
+    local opened = {} -- the path a mod has said -> the one it was found by
+    for _, name in ipairs(OPENS) do
+        wrap(name, function(real)
+            return function(path, ...)
+                if type(path) == "string" and not isThere(PackPath(path)) and isThere(root .. path) then
+                    opened[path] = beside .. path
+                    path = opened[path]
+                end
+                return real(path, ...)
+            end
+        end)
+    end
+    for _, name in ipairs(FINDS) do
+        wrap(name, function(real)
+            return function(path, ...)
+                return real(path ~= nil and opened[path] or path, ...)
+            end
+        end)
+    end
+
+    -- What asks for a picture that is defined already names it like `define_texture` does, by a definition or by its path only.
+    for _, name in ipairs({ "get_texture", "reload_texture" }) do
+        wrap(name, function(real)
+            return function(what, ...)
+                local isPath = type(what) == "string"
+                local path, place = isPath and what or what ~= nil and what.texture_path or nil, nil
+                if type(path) == "string" and PackSetup ~= nil and PackSetup.picture ~= nil and not isThere(PackPath(path)) then
+                    place = PackSetup.picture(packDir, path)
+                end
+                if place == nil or isPath then
+                    return real(place or what, ...)
+                end
+                what.texture_path = place
+                local out = table.pack(pcall(real, what, ...))
+                what.texture_path = path
+                if not out[1] then
+                    error(out[2], 0)
+                end
+                return table.unpack(out, 2, out.n)
+            end
+        end)
+    end
+
+    --- What is in one of the mod's folders, by the names that it has there.
+    for _, name in ipairs({ "list_dir", "list_data_dir" }) do
+        wrap(name, function(real)
+            return function(dir)
+                local list = real(beside .. tostring(dir or "."))
+                if type(list) ~= "table" then
+                    return list
+                end
+                local out = {}
+                for i, path in ipairs(list) do
+                    out[i] = path:sub(1, #beside) == beside and path:sub(#beside + 1) or path
+                end
+                return out
+            end
+        end)
+    end
+
+    --- @param lib string # io | os
+    --- @param functions table<string, fun(real: function): function>
+    local function library(lib, functions)
+        local real = engine[lib]
+        if type(real) ~= "table" or rawget(env, lib) ~= nil then
+            return
+        end
+        local own = {}
+        for name, make in pairs(functions) do
+            if type(real[name]) == "function" then
+                own[name] = make(real[name])
+            end
+        end
+        if next(own) ~= nil then
+            env[lib] = setmetatable(own, { __index = real })
+        end
+    end
+
+    local function reads(mode)
+        return mode == nil or tostring(mode):sub(1, 1) == "r"
+    end
+
+    --- The folder that something new is written into may not be there yet, and only the engine can make one.
+    local function openIn(folder, name, mode, real)
+        local file, why, code = io.open(folder .. tostring(name), mode or "r")
+        if file == nil and not reads(mode) then
+            return real(beside .. tostring(name), mode)
+        end
+        return file, why, code
+    end
+
+    library("io", {
+        open_mod = function(real)
+            return function(name, mode)
+                return openIn(root, name, mode, real)
+            end
+        end,
+        open_data = function(real)
+            return function(name, mode)
+                local file, why, code = openIn(data, name, mode, real)
+                if file == nil and reads(mode) then
+                    file = real(name, mode) -- (what it has written here until dev134 is in our own folder)
+                end
+                return file, why, code
+            end
+        end,
+    })
+    library("os", {
+        remove_mod = function()
+            return function(name)
+                return os.remove(root .. tostring(name))
+            end
+        end,
+        remove_data = function(real)
+            return function(name)
+                local done, why, code = os.remove(data .. tostring(name))
+                return real(name) or done, why, code
+            end
+        end,
+    })
+
+    -- Text that a mod turns into a function runs among the mod's own globals and not among ours.
+    wrap("load", function(real)
+        return function(chunk, name, _, globals)
+            return real(chunk, name, "t", globals == nil and env or globals)
+        end
+    end)
+    wrap("loadfile", function()
+        return function(path, _, globals)
+            path = tostring(path)
+            -- (an unsafe script says it from the game's folder, any other one from its own)
+            if env.meta.unsafe ~= true and path:match("^%a:") == nil then
+                path = root .. path
+            end
+            local source, why = readFile(path)
+            if source == nil then
+                return nil, why
+            end
+            return load(source, "@" .. path, "t", globals == nil and env or globals)
+        end
+    end)
+    wrap("dofile", function()
+        return function(path)
+            local chunk, why = env.loadfile(path)
+            if chunk == nil then
+                error(why, 0)
+            end
+            return chunk()
+        end
+    end)
+end
+
 -- ------------------------------------------------------------------- the report
 
 --- Load a content mod's Lua into a sandbox and report what happened.
@@ -1900,7 +3912,7 @@ function module.host(packDir, opts)
     local report = {
         ok = false, err = nil, modules = {}, callbacks = {}, missing = {}, files = 0,
         refused = 0, missingModules = {}, missingTextures = {},
-        skippedTextures = {},
+        skippedTextures = {}, unusableTextures = {},
     }
     opts.packDir = packDir -- so the sandbox can name the mod in its own messages
     local env = module.newSandbox(report, opts)
@@ -1908,12 +3920,14 @@ function module.host(packDir, opts)
     -- they land HERE and not in _G. See module.envs.
     module.envs[packDir] = env
     report.env = env
+    installFiles(env, packDir)
     installImports(env, packDir, report, opts.sources)
 
     local entry = opts.entry or "main"
     local ok, err = pcall(function()
         return env.require(entry)
     end)
+    report.loaded = true
     -- Adapters match on globals the mod defines, so they can only be looked for once
     -- its chunk has run.
     if report.determinism ~= nil then
@@ -1951,6 +3965,9 @@ function module.summarize(report)
         out[#out + 1] = "  TEXTURES NOT FOUND under this pack -- its assets are not"
             .. " linked in, or are linked to another mod: "
             .. table.concat(report.missingTextures, ", ")
+    end
+    if #(report.unusableTextures or {}) > 0 then
+        out[#out + 1] = "  TEXTURES THAT ARE HERE AND CANNOT BE USED: " .. table.concat(report.unusableTextures, ", ")
     end
     if #(report.skippedTextures or {}) > 0 then
         out[#out + 1] = string.format(
@@ -2033,6 +4050,9 @@ end
 --- Several mods can be hosted together as long as at most one of them ships assets;
 --- PackSetup.plan is what enforces that, because the asset folders are junctioned
 --- into our pack under their own names and two mods cannot both own "Data".
+---
+--- A line is a name, a comma in it included (dev133). Until then a folder like "Skies, seas and more" was two mods
+--- that are not there: nothing was hosted, and each start asked for the next one.
 --- @return string[]
 function module.requestedPacks()
     local names = {}
@@ -2043,7 +4063,7 @@ function module.requestedPacks()
         end
         local body = f:read("*a") or ""
         f:close()
-        for raw in body:gmatch("[^\r\n,]+") do
+        for raw in body:gmatch("[^\r\n]+") do
             local name = raw:gsub("^%s+", ""):gsub("%s+$", "")
             if name ~= "" then
                 names[#names + 1] = name
@@ -2071,12 +4091,18 @@ function module.autoHost()
     return reports
 end
 
+--- Which ticked mod has stopped with an error as it was loaded, and with which: pack -> what it said. The menu tells the player
+--- (setupUI.lua, `note`). Until dev134 it said to restart the game, which changes nothing about an error.
+--- @type table<string, string>
+module.faults = {}
+
 --- @param packDir string
 --- @return ModHostReport?
 function module.hostOne(packDir)
     if packDir == nil then
         return nil -- no flag file; this build behaves exactly like the shipping one
     end
+    module.faults[packDir] = nil
     local mainSrc = nil
     pcall(function()
         local f = io.open("Mods/Packs/" .. packDir .. "/main.lua", "r")
@@ -2122,6 +4148,14 @@ function module.hostOne(packDir)
         end
     end
 
+    -- Its pictures have come into our folder in this start, or some of its files have changed (dev135). Playlunky only
+    -- looks at what is there as the game starts, and the game would close at the first picture that it has not converted.
+    if PackSetup ~= nil and PackSetup.isFresh ~= nil and PackSetup.isFresh(packDir) then
+        errorf("mod host: NOT hosting %s in this start -- files of it have just come into this pack, and Playlunky"
+            .. " takes them in as the game starts. Restart the game once more.", packDir)
+        return nil
+    end
+
     local residual = module.ourBlockIn(mainSrc)
     if residual ~= nil then
         errorf("mod host: NOT hosting %s -- its main.lua still contains a Modded"
@@ -2137,10 +4171,13 @@ function module.hostOne(packDir)
     })
     if report == nil then
         errorf("mod host: %s did not load -- see the traceback above", packDir)
+        module.faults[packDir] = "an error in Modded Online"
         return nil
     end
     if report.ok then
         hosted[#hosted + 1] = packDir
+    else
+        module.faults[packDir] = tostring(report.err)
     end
     -- Printed, and held for the first run's log: this runs at boot, before any log
     -- is open, so the plain `line` this used to be went nowhere. The summary is the
@@ -2158,51 +4195,63 @@ end
 
 -- ---------------------------------------------------- the hosted mods' run state
 --
--- What a player folded back into a run under way needs of each hosted mod's memory,
--- handed over by the adapters that know where a mod keeps its run (see "a hosted
--- mod's run state" in determinism.lua). The world host that folds them in takes it
--- from its own load of the floor; the returning player's machine puts it in (see
--- "bringing a player back" in eventSync.lua).
+-- What a game that comes into a run under way needs of each hosted mod's memory, a player's (src/joins.lua) or the
+-- simulation server's (src/serverReturn.lua), handed over by the adapters that know where a mod keeps its run (see "a
+-- hosted mod's run state" in determinism.lua). The world host takes it from its own load of the floor, and the game
+-- that comes in puts it in.
 
 --- Every hosted mod's run state: pack -> its state. nil and why not when any hosted
---- mod cannot hand its run over -- then a returning player waits for the next run.
+--- mod cannot hand its run over.
+---
+--- `partly` (dev126): the floor of whoever comes in is compared with the others' before it
+--- counts for anything, so they take what there is. What is not handed over is listed.
+--- @param partly boolean?
 --- @return table<string, string>? states
 --- @return string? why
-function module.captureRunState()
+--- @return string[]? lacking # with `partly`
+function module.captureRunState(partly)
     local packs = module.hostedPacks()
     if #packs == 0 then
         return nil, "no mod is hosted"
     end
-    local out, total = {}, 0
+    partly = partly == true
+    local out, total, lacking = {}, 0, {}
     for _, packDir in ipairs(packs) do
         local control = module.controls[packDir]
         if control == nil or type(control.captureRun) ~= "function" then
-            return nil, tostring(packDir) .. " is not set up for it"
+            if not partly then
+                return nil, tostring(packDir) .. " is not set up for it"
+            end
+            lacking[#lacking + 1] = tostring(packDir) .. ": not set up for it"
+        else
+            local ok, blob, why, without = pcall(control.captureRun, partly)
+            if ok and type(blob) == "string" then
+                out[packDir] = blob
+                total = total + #blob
+                for _, what in ipairs(partly and without or {}) do
+                    lacking[#lacking + 1] = tostring(packDir) .. ": " .. tostring(what)
+                end
+            else
+                local text = tostring(packDir) .. ": " .. tostring(ok and why or blob)
+                if not partly then
+                    return nil, text
+                end
+                lacking[#lacking + 1] = text
+            end
         end
-        local ok, blob, why = pcall(control.captureRun)
-        if not ok then
-            return nil, tostring(packDir) .. ": " .. tostring(blob)
-        end
-        if type(blob) ~= "string" then
-            return nil, tostring(packDir) .. ": " .. tostring(why)
-        end
-        out[packDir] = blob
-        total = total + #blob
+    end
+    if next(out) == nil then
+        return nil, table.concat(lacking, ", ")
     end
     -- they ride one datagram together, which the client reads 32 KB of at most
     local limit = Determinism ~= nil and Determinism.runStateMax or 16000
     if total > limit then
         return nil, string.format("the hosted mods' run is too big to send (%d characters)", total)
     end
+    if partly then
+        return out, nil, lacking
+    end
     return out
-end
-
---- Can every hosted mod hand its run over right now?
---- @return boolean ok
---- @return string? why
-function module.runStateSupported()
-    local states, why = module.captureRunState()
-    return states ~= nil, why
 end
 
 --- Put the run states the world host captured into this machine's hosted mods.
@@ -2211,7 +4260,7 @@ end
 --- @return boolean allApplied
 function module.applyRunState(states)
     if type(states) ~= "table" then
-        return { "no run state came with the fold-in" }, false
+        return { "no run state came along" }, false
     end
     local lines, all = {}, true
     local hostedHere = {}
@@ -2220,7 +4269,7 @@ function module.applyRunState(states)
         local blob = states[packDir]
         local control = module.controls[packDir]
         if type(blob) ~= "string" then
-            lines[#lines + 1] = tostring(packDir) .. ": none came with the fold-in"
+            lines[#lines + 1] = tostring(packDir) .. ": none came along"
             all = false
         elseif control == nil or type(control.applyRun) ~= "function" then
             lines[#lines + 1] = tostring(packDir) .. ": not set up for it"
@@ -2266,6 +4315,39 @@ function module.runStateDigest()
         end
     end
     return any and h or nil
+end
+
+--- What a rollback keeps of every hosted mod, and puts back at a load
+--- (src/rollback.lua): its determinism clock. The engine's save state restores the
+--- engine; the clock is ours, and a load putting time_total back must not read as a
+--- restart to it. Each pack's own run state is not taken here: whether a mod's state
+--- survives a load is what the rollback self-test measures (its run digest).
+--- @return table
+function module.rollbackCapture()
+    local out = {}
+    for _, packDir in ipairs(module.hostedPacks()) do
+        local control = module.controls[packDir]
+        if control ~= nil and type(control.clockState) == "function" then
+            local ok, s = pcall(control.clockState)
+            if ok and type(s) == "table" then
+                out[packDir] = { clock = s }
+            end
+        end
+    end
+    return out
+end
+
+--- @param data table
+function module.rollbackRestore(data)
+    if type(data) ~= "table" then
+        return
+    end
+    for packDir, saved in pairs(data) do
+        local control = module.controls[packDir]
+        if control ~= nil and type(control.setClockState) == "function" and type(saved) == "table" then
+            pcall(control.setClockState, saved.clock)
+        end
+    end
 end
 
 ModHost = module

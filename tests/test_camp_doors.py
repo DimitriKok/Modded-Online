@@ -67,3 +67,15 @@ def test_a_rebuilt_camp_drops_the_previous_camps_doors():
     assert int(rt.eval("mainDoorUid")) == 1567
     assert rt.eval("campDoors[1567]") is False, "the main exit"
     assert list(rt.eval("campDoors[1561]").values()) == [1, 1, 1], "the tutorial door"
+
+
+def test_the_log_says_how_far_the_prologue_is():
+    """In the save that is in force in this camp. A camp that begins with the first time, for whatever reason, was reported twice, and nobody could tell by what."""
+    for save, said in (("{ tutorial_state = 1 }", "1"), ("{}", "nil"), ("nil", "nil"), ("setmetatable({}, { __index = function() error('no') end })", "nil")):
+        rt = lupa.LuaRuntime(unpack_returned_tuples=True)
+        rt.execute(ENV)
+        rt.execute("lines = {} DesyncLog = { earlyEvent = function(fmt, ...) lines[#lines + 1] = fmt:format(...) end }")
+        rt.execute("savegame = " + save)
+        rt.execute(poll_source())
+        rt.execute("build(1593, 1587); pollG()")
+        assert list(rt.eval("lines").values()) == ["camp doors hooked: 1587=1-1(theme 1), 1593=main exit | prologue at %s of 4" % said]

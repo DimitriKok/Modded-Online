@@ -188,7 +188,7 @@ def test_run_start_tells_the_mods_before_it_warps():
     """The state has to be set before anything generates, or 1-1 is already built as
     an ordinary level by the time the mod is told."""
     at = EVENT_SYNC.index("ModHost.runStartedFromDoor")
-    warp = EVENT_SYNC.index("moWarp(1, 1, THEME.DWELLING)", at - 4000)
+    warp = EVENT_SYNC.index("moWarp(1, 1, THEME.DWELLING, ", at - 4000)
     assert at < warp, "the mods are told about the door after the warp is booked"
 
 
@@ -305,13 +305,14 @@ def test_the_main_exit_and_a_door_to_1_1_are_different_choices():
     assert 'return "main"' in body
 
 
-def test_an_out_of_date_server_is_named_rather_than_left_to_look_like_the_bug():
+def test_a_server_that_drops_the_door_gets_no_connection():
     """Servers before 1.0.11 discard a 1-1 door as the main exit, which is exactly
-    this bug's symptom with none of this code at fault."""
-    at = EVENT_SYNC.index("local startAt = payload.start")
-    body = EVENT_SYNC[at:at + 2000]
-    assert "out of date" in body
-    assert "1.0.11" in body
+    this bug's symptom with none of this code at fault. This was said at the start of
+    a run, and to people whose server was the newest one (dev134)."""
+    net = (PACK / "src" / "netCore.lua").read_text(encoding="utf-8")
+    oldest = net.split('module.OLDEST_RELAY = "')[1].split('"')[0]
+    assert tuple(map(int, oldest.split("."))) >= (1, 0, 11)
+    assert "server is out of date" not in EVENT_SYNC.split("local function onRunStart")[1].split("\nend\n")[0]
 
 
 # ---------------------------------------------------------------- the wire itself

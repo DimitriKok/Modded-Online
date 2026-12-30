@@ -62,6 +62,15 @@ CHUNK = (
     + extract("local function writeMenuFields(props, now, prev)")
     + extract("local function applyAgreedMenu(field)")
     + extract("local function restoreDeviceMenu()")
+    + extract("local function pastCutoff(gone)")
+    # phase 3's guessing, which the gate asks about a missing input (dev90)
+    + extract("local function lastKnownInput(netSlot, at)")
+    + extract("local function firstGuess(netSlot)")
+    + extract("local function anyGuessBefore(at)")
+    + extract("local function canGuess(netSlot)")
+    + extract("local function guessInput(netSlot)")
+    + extract("local function inputAt(netSlot)")
+    + extract("local function requestFill(netSlot)")
     + extract("local function preUpdate()")
     + """
 preUpdateG = preUpdate
@@ -85,7 +94,6 @@ REDUNDANCY = 18
 CHECK_EVERY = 120
 SENTINEL = 1 << 15
 sentinelSupported = true
-MENU_OFF_FRAMES = 8
 active = true
 EventSync = nil
 DesyncLog = nil
@@ -93,7 +101,6 @@ Chat = nil
 myModValue = nil
 modUiPauseWas = false
 menuSyncOn = false
-menuOffFrames = 0
 awaitLoadBoundary = false
 engaged = true
 engagedScreen = SCREEN.TRANSITION
@@ -107,7 +114,14 @@ lastInjected = nil
 stallStartMs = nil
 stallReportedMs = nil
 localHeld = false
-module = { sendChecksum = function() end }
+module = { sendChecksum = function() end, serverLag = function() return nil end, padSeen = true,
+           modPause = function(stands) modUiPauseWas = stands end }
+-- dev88: what preUpdate closes over to pace a simulation server (none here)
+observer = false
+serverLink = { LAG_HOLD = 180, LAG_RESUME = 150, WAIT_MAX_MS = 8000, BEACON_FRAMES = 6 }
+-- dev90: phase 3's guesses and held checksums (none here: no Rollback)
+predictBuf, deferredChecks, myCore = {}, {}, {}
+Rollback = nil
 function SafeCall(_, f, ...) return f(...) end
 errors = {}
 function errorf(fmt, ...) errors[#errors + 1] = string.format(fmt, ...) end
@@ -116,7 +130,6 @@ function sendRecentInputs() end
 stalls = 0
 function reportStall() stalls = stalls + 1 end
 function menuSyncTick() end
-function menuSyncStop() end
 function get_player() return nil end
 function allRealPlayersDead() return false end
 function hidePlayerEntity() end

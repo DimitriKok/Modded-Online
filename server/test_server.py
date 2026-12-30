@@ -32,6 +32,7 @@ class FakeClient(asyncio.DatagramProtocol):
         self.inbox: asyncio.Queue = asyncio.Queue()
         self.applied_events: list[dict] = []
         self.states_seen: list[dict] = []
+        self.base = 0  # what the server had said before we came: none of it is for us
         self.next_cseq = 1
         self.acked_cseqs = []
         self.deaf = False
@@ -52,7 +53,7 @@ class FakeClient(asyncio.DatagramProtocol):
                 self.applied_events.append(msg)
             # ack cumulative highest contiguous seq
             self.applied_events.sort(key=lambda e: e["seq"])
-            high = 0
+            high = self.base
             for e in self.applied_events:
                 if e["seq"] == high + 1:
                     high = e["seq"]
@@ -79,19 +80,20 @@ class FakeClient(asyncio.DatagramProtocol):
             if msg.get("t") == msg_type:
                 return msg
 
-    async def create_room(self, mod="Spelunky 2.5", modv="2025.12-dev0"):
+    async def create_room(self, mod="Spelunky 2.5", modv="2025.12-dev0", **can):
         self.send({"t": "create", "name": self.name, "port": self.listen_port,
-                   "mod": mod, "modv": modv})
+                   "mod": mod, "modv": modv, **can})
         joined = await self.expect("joined")
         self.room, self.slot = joined["room"], joined["slot"]
         return joined
 
-    async def join_room(self, code: str, mod="Spelunky 2.5", modv="2025.12-dev0"):
+    async def join_room(self, code: str, mod="Spelunky 2.5", modv="2025.12-dev0", **can):
         self.room = code
         self.send({"t": "join", "name": self.name, "port": self.listen_port,
-                   "mod": mod, "modv": modv})
+                   "mod": mod, "modv": modv, **can})
         joined = await self.expect("joined")
-        self.slot = joined["slot"]
+        self.slot, self.base = joined["slot"], int(joined.get("base", 0))
+        self.applied_events = [e for e in self.applied_events if e["seq"] > self.base]
         return joined
 
     async def matchmake(self, mod="Spelunky 2.5", modv="2025.12-dev0", started=False, find=False):
@@ -107,9 +109,13 @@ class FakeClient(asyncio.DatagramProtocol):
         self.room, self.slot = joined["room"], joined["slot"]
         return joined
 
-    def send_event(self, kind: str, payload):
-        self.send({"t": "event", "cseq": self.next_cseq, "k": kind, "p": payload})
+    def send_event(self, kind: str, payload, epoch=None):
+        self.send({"t": "event", "cseq": self.next_cseq, "k": kind, "p": payload,
+                   **({} if epoch is None else {"epoch": epoch})})
         self.next_cseq += 1
+
+    def got(self, *kinds) -> list[dict]:
+        return [e for e in self.applied_events if e["k"] in kinds]
 
 
 async def start_fake_client(name: str, port: int) -> FakeClient:
@@ -120,6 +126,10 @@ async def start_fake_client(name: str, port: int) -> FakeClient:
 
 
 checks_failed = 0
+
+# what a game of today says that it can do (Network.connect)
+TODAY = {"inputv": 1, "floorv": 1, "gearv": 1, "supplyv": 1, "healthv": 1, "goldv": 1, "takev": 2, "worldv": 2,
+         "dicev": 1, "backv": 1, "coverv": 1, "refv": 3, "joinv": 1}
 
 
 def check(cond, label):
@@ -389,7 +399,7 @@ async def run_tests():
     check(joined["slot"] == 1,
           "port-0 client receives pushes at its source address (no forwarding)")
 
-    print("instant restart (host only, fresh seed, ready state irrelevant):")
+    print("instant restart (whoever is in the run, fresh seed, ready state irrelevant):")
     carol = await start_fake_client("Carol", 26906)
     dave = await start_fake_client("Dave", 26907)
     await carol.create_room()
@@ -411,9 +421,10 @@ async def run_tests():
     await asyncio.sleep(0.2)
     carol.send({"t": "start"})
     await asyncio.sleep(0.5)
+    dave.send({"t": "endrun"})
     dave.send({"t": "restart"})
     err = await dave.expect("error")
-    check(err["err"] == "not_host", "non-host restart is refused")
+    check(err["err"] == "not_host", "a restart by somebody who has left the run is refused")
     dave.send({"t": "ready", "ready": False})  # unready mid-run
     await asyncio.sleep(0.2)
     carol.send({"t": "restart", "n": "nonce-1"})
@@ -421,7 +432,7 @@ async def run_tests():
     c_starts = [e for e in carol.applied_events if e["k"] == "run_start"]
     d_starts = [e for e in dave.applied_events if e["k"] == "run_start"]
     check(len(c_starts) == 2 and len(d_starts) == 2,
-          "host restart re-broadcasts run_start even with an unready player")
+          "a restart re-broadcasts run_start even with an unready player")
     check(len(c_starts) == 2 and c_starts[0]["p"]["seed"] != c_starts[1]["p"]["seed"],
           "the restarted run gets a fresh seed")
     carol.send({"t": "restart", "n": "nonce-1"})  # resend of the same request
@@ -570,48 +581,59 @@ async def run_tests():
     check(len(cj1_starts2) == 2 and len(cj1_starts2[-1]["p"]["slots"]) == 3,
           "the next run includes the code late-joiner (3 players)")
 
-    print("Phase 2 mid-run join: join_pending signal + joinfloor resync:")
+    print("who comes while a run is on is let into it at its next door:")
     pj1 = await start_fake_client("PJ1", 26950)
     pj2 = await start_fake_client("PJ2", 26951)
     pj3 = await start_fake_client("PJ3", 26952)
-    await pj1.create_room(modv="phase2-test")
-    await pj2.join_room(pj1.room, modv="phase2-test")
+    await pj1.create_room(modv="door-test", **TODAY)
+    await pj2.join_room(pj1.room, modv="door-test", **TODAY)
     pj1.send({"t": "ready", "ready": True})
     pj2.send({"t": "ready", "ready": True})
     await asyncio.sleep(0.2)
     pj1.send({"t": "start"})
     await asyncio.sleep(0.5)
-    await pj3.join_room(pj1.room, modv="phase2-test")  # late-join by code, mid-run
-    pj3.send({"t": "ready", "ready": True})             # readying -> join_pending to the party
+    epoch = pj1.got("run_start")[0]["seq"]
+    check(pj1.got("run_start")[0]["p"].get("joinv") == 1, "every game of the run can, so somebody may come in")
+    await pj3.join_room(pj1.room, modv="door-test", **TODAY)  # by code, while the run is on
+    pj3.send({"t": "ready", "ready": True})
     await asyncio.sleep(0.3)
-    jp = [e for e in pj1.applied_events if e["k"] == "join_pending"]
-    check(len(jp) == 1 and jp[0]["p"]["slot"] == pj3.slot,
-          "a readied mid-run late-joiner emits a join_pending to the party")
-    starts_before = len([e for e in pj1.applied_events if e["k"] == "run_start"])
-    # the host folds them in at the party's CURRENT floor (2-1), keeping progress.
-    # the evolved floor seed EXCEEDS 32 bits — it must pass through verbatim (a
-    # 32-bit mask / re-randomize here is what put the joiner on a different world).
-    big_seed = [5_000_000_000, 222]  # 5e9 > 2**32
-    snap = {"meta": {"lc": 7}, "pl": {"1": {"hp": 4, "bo": 2}}}  # host state (level_count etc.)
-    pj1.send({"t": "joinfloor", "w": 2, "l": 1, "th": 6,
-              "a": big_seed[0], "b": big_seed[1], "ord": 4, "st": snap})
-    await asyncio.sleep(0.5)
-    p2_starts = [e for e in pj1.applied_events if e["k"] == "run_start"]
-    check(len(p2_starts) == starts_before + 1, "joinfloor produces one run_start")
-    last = p2_starts[-1]["p"]
-    check(last.get("floor") == {"w": 2, "l": 1, "t": 6} and last.get("ord") == 4,
-          "the join run_start carries the party's floor + ordinal (progress kept, not 1-1)")
-    check(len(last["slots"]) == 3, "the join run_start roster includes the late-joiner (3 players)")
-    check(last["seed"] == big_seed,
-          "the join run_start passes the host's >32-bit floor seed through EXACTLY (same world)")
-    check(last.get("st") == snap,
-          "the join run_start carries the host's state snapshot (level_count etc. — same world)")
+    check(not pj1.got("coming") and not pj3.got("coming", "run_start"), "nothing happens on the floor they are on")
+    # the two go through the transition behind it, and both say what they would load
+    kit = {str(i): [4, 4, 4, 0] for i in (1, 2)}
+    gear = {str(i): [0, 0, 0, 0, -1, False, False, 0] + [0] * 30 for i in (1, 2)}
+    view = {"w": 1, "l": 2, "t": 1, "a": 11, "b": -22, "o": [1, 1, 1], "kit": kit, "gear": gear}
+    for c in (pj1, pj2):
+        c.send({"t": "state", "d": {"s": 2, "f": 5, "i": [0], "epoch": epoch}})
+        c.send_event("tready", {"k": 1, "e": epoch, "s": 2, "v": view}, epoch)
+    await asyncio.sleep(0.6)
+    for c in (pj1, pj2):
+        check([e["k"] for e in c.got("coming", "floor_go")] == ["coming", "floor_go"],
+              f"{c.name} hears who comes in, and then where the door leads")
+    check(pj1.got("coming")[0]["p"]["o"] == [1, 2, 3] and list(pj1.got("coming")[0]["p"]["j"]) == ["3"],
+          "slot 3 has the third spelunker from there on, on every game")
+    check(len(pj3.got("coming")) == 1 and not pj3.got("run_start"), "and nobody starts a run for it")
+    whole = {"s": 3, "ord": 2, "w": 1, "l": 2, "t": 1, "a": 5_000_000_000, "b": -22, "st": {}, "gen": {}, "dk": []}
+    data = base64.b64encode(json.dumps(whole).encode()).decode()
+    pj2.send_event("runpart", {"s": 3, "i": 1, "n": 1, "d": data}, epoch)
+    await asyncio.sleep(0.3)
+    check(not [e for e in pj3.got("runpart") if e["p"]], "the run comes from the world host and from nobody else")
+    pj1.send_event("runpart", {"s": 3, "i": 1, "n": 1, "d": data}, epoch)
+    await asyncio.sleep(0.4)
+    parts = [e["p"] for e in pj3.got("runpart") if e["p"]]
+    check(len(parts) == 1, "whoever comes in gets the world host's run")
+    came = json.loads(base64.b64decode(parts[0]["d"])) if parts else {}
+    check(came.get("a") == 5_000_000_000, "with a seed of more than 32 bits as it was")
+    check(sorted(came.get("run", {}).get("slots", {})) == ["1", "2", "3"], "and everybody who is in it")
+    check(not [e for e in pj2.got("runpart") if e["p"]], "the others get none of it")
+    for client in (pj1, pj2, pj3):
+        client.send({"t": "leave"})
+    await asyncio.sleep(0.3)
 
-    print("rejoin after leaving mid-run: a returning leaver is baselined + folds back in:")
+    print("rejoin after leaving mid-run: a returning leaver is baselined and waits for the next door:")
     rj1 = await start_fake_client("RJ1", 26960)
     rj2 = await start_fake_client("RJ2", 26961)
-    await rj1.create_room(modv="rejoin-test")
-    await rj2.join_room(rj1.room, modv="rejoin-test")
+    await rj1.create_room(modv="rejoin-test", **TODAY)
+    await rj2.join_room(rj1.room, modv="rejoin-test", **TODAY)
     rj1.send({"t": "ready", "ready": True})
     rj2.send({"t": "ready", "ready": True})
     await asyncio.sleep(0.2)
@@ -634,7 +656,7 @@ async def run_tests():
     check(rj_room in protocol.rooms and protocol.rooms[rj_room].clients[rj2.cid].left_run,
           "the leaver is out of the run (left_run) but still in the room")
     # RJ2 comes back mid-run with the SAME cid (reconnect branch of join_room)
-    rejoined = await rj2.join_room(rj_room, modv="rejoin-test")
+    rejoined = await rj2.join_room(rj_room, modv="rejoin-test", **TODAY)
     check(int(rejoined.get("base", 0)) > 0,
           "a returning leaver's reliable channel is baselined past the running backlog")
     check(protocol.rooms[rj_room].clients[rj2.cid].late_pending,
@@ -642,12 +664,14 @@ async def run_tests():
     check(protocol.rooms[rj_room].clients[rj2.cid].next_client_seq == 1,
           "a reconnect resets the receive sequence so the returning client's events aren't dropped")
     starts_before = len([e for e in rj1.applied_events if e["k"] == "run_start"])
-    # readying up while out of the run tells the party to fold them in at the next floor
+    # ready while out of the run: they wait for its next door, and everybody sees that
+    await asyncio.sleep(0.2)  # (what the lobby said as they came is there by then)
+    while not rj1.inbox.empty():
+        rj1.inbox.get_nowait()
     rj2.send({"t": "ready", "ready": True})
+    lobby = await rj1.expect("lobby")
+    check(lobby["started"] and lobby["joins"] == [rj2.slot], "the lobby says that a returning leaver waits to come in")
     await asyncio.sleep(0.3)
-    jp = [e for e in rj1.applied_events
-          if e["k"] == "join_pending" and e["p"]["slot"] == rj2.slot]
-    check(len(jp) >= 1, "a returning leaver readying up emits a join_pending to the party")
     check(len([e for e in rj1.applied_events if e["k"] == "run_start"]) == starts_before,
           "the returning leaver does NOT restart the running game")
     # The returning client restarted its own outbound sequence at cseq=1 (resetChannel
@@ -1126,7 +1150,7 @@ async def run_tests():
         client.send({"t": "leave"})
     await asyncio.sleep(0.3)
 
-    print("host give-up hand-off (End Adventure) keeps a private room open:")
+    print("a private room outlives its host, too:")
     gh = await start_fake_client("GiveUpHost", 26924)
     gp = await start_fake_client("GiveUpPeer", 26925)
     await gh.create_room()  # a PRIVATE room; gh is the host (slot 1)
@@ -1137,20 +1161,18 @@ async def run_tests():
     gh.send({"t": "start"})
     await asyncio.sleep(0.4)
     gu_room = gh.room
-    gh.send({"t": "leave", "ho": 1})  # the HOST ends their adventure (hand-off leave)
+    gh.send({"t": "leave"})
     await asyncio.sleep(0.4)
-    check(gu_room in protocol.rooms,
-          "a hand-off leave keeps the private room open (host give-up)")
+    check(gu_room in protocol.rooms, "the host leaving does not close the room")
     check(gu_room in protocol.rooms and len(protocol.rooms[gu_room].clients) == 1,
-          "only the give-up host was removed")
+          "only the host was removed")
     gu_left = [e for e in gp.applied_events if e["k"] == "player_left" and e["p"]["slot"] == 1]
-    check(len(gu_left) >= 1, "the remaining player is told the host gave up (player_left)")
+    check(len(gu_left) == 1, "the remaining player is told that the host left (player_left)")
     check(gu_room in protocol.rooms and protocol.rooms[gu_room].started,
-          "the run keeps going for the remaining player after the host gives up")
-    gp.send({"t": "leave"})  # a PLAIN leave by the new host still closes the private room
+          "the run keeps going for the remaining player")
+    gp.send({"t": "leave"})
     await asyncio.sleep(0.3)
-    check(gu_room not in protocol.rooms,
-          "a plain host leave still closes the private room")
+    check(gu_room not in protocol.rooms, "it closes when nobody is left in it")
 
     print("public rooms outlive their host (close only when empty):")
     p1 = await start_fake_client("P1", 26920)
@@ -1171,19 +1193,22 @@ async def run_tests():
 
     keepalive.cancel()  # stop the witness heartbeat; the shutdown checks need rooms to close
     await asyncio.sleep(0.05)
-    print("host departure closes the room (and the server once idle):")
+    print("the last player's departure closes the room (and the server once idle):")
     carol.send({"t": "leave"})
-    err = await dave.expect("error")
-    check(err["err"] == "host_left", "remaining clients are told the host left")
-    check(carol.room not in protocol.rooms, "the host's room is gone")
+    await asyncio.sleep(0.2)
+    check(carol.room in protocol.rooms and protocol.rooms[carol.room].host().name == "Dave",
+          "whoever is left is the host now")
+    dave.send({"t": "leave"})
+    await asyncio.sleep(0.2)
+    check(carol.room not in protocol.rooms, "the empty room is gone")
     check(protocol.shutdown is False,
           "server stays up while other rooms are still open")
     rita.send({"t": "leave"})
     alice.send({"t": "leave"})
     await asyncio.sleep(0.2)
-    check(not protocol.rooms, "all rooms closed after their hosts left")
+    check(not protocol.rooms, "all rooms closed after their players left")
     check(protocol.shutdown is True,
-          "server shuts down once the last host leaves")
+          "server shuts down once the last player leaves")
 
     print("dedicated server (--dedicated) stays up across sessions:")
     # drop_client only touches in-memory room state and (best-effort) sends,
@@ -1200,11 +1225,11 @@ async def run_tests():
 
     ded = make_server_with_lone_host(dedicated=True)
     check(ded.shutdown is False,
-          "dedicated server does NOT exit when the last host leaves")
+          "dedicated server does NOT exit when the last player leaves")
     check("ROOM" not in ded.rooms, "dedicated server still closes the emptied room")
     plain = make_server_with_lone_host(dedicated=False)
     check(plain.shutdown is True,
-          "default (auto-launched) server still exits when the last host leaves")
+          "default (auto-launched) server still exits when the last player leaves")
 
     ticker.cancel()
     transport.close()

@@ -18,8 +18,9 @@ Nothing is posted unless **both** of these are true:
 * **The file.** This is the desync log of that one run (up to the moment it was sent), from the player's own game.
   It holds the players' names in the room, the mod list, seeds, and per-floor and
   per-frame sync data.
-  * The server replaces every IPv4 address in it with `x.x.x.x`.
-  * It replaces the account name in any `C:\Users\<name>\...` path with `<user>`.
+  * The server replaces every IPv4 address in it with `x.x.x.x`, and every IPv6 address with `x:x`.
+  * It replaces the account name in any `C:\Users\<name>\...` or `/home/<name>/...` path with `<user>`,
+    and a Steam id with `<steam id>`.
 * **The message.** This says:
   * what desynced (e.g. `FLOOR DESYNC seq 15`);
   * the player's name, slot and room code;
@@ -96,6 +97,8 @@ used.
 |---|---|
 | Size of one log | 4 MB. The game trims a longer run to its start and its end, and says what it cut. |
 | Logs per player | 6 an hour |
+| Logs from one address | 24 an hour |
+| Logs arriving at once, server-wide | 8 |
 | Logs posting at once, server-wide | 4 |
 | Discord rate limits | Waited out and retried a few times. Anything else (missing permissions, a deleted channel) is logged on the server and told to the player. |
 

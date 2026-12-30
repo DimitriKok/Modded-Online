@@ -332,10 +332,10 @@ def machine(items=None):
     return rt
 
 
-def host_in_a_run():
+def host_in_a_run(items=None):
     """The world host, three worlds in: a plan rolled, quests under way, a custom item
     carried into the transition, with this machine's own hook ids on it."""
-    rt = machine()
+    rt = machine(items)
     rt.execute("""
         local game = env.sp25.probeGame()
         game.sp25World = 7
@@ -362,10 +362,10 @@ def host_in_a_run():
     return rt
 
 
-def host_leaving_the_transition():
+def host_leaving_the_transition(items=None):
     """...and its load of the next floor has read the transition it is leaving: player 1
     holds a ray gun with two shots and the quest's egg, player 2 rides the rapid Qilin."""
-    rt = host_in_a_run()
+    rt = host_in_a_run(items)
     rt.execute("""
         env.qilinProbe.track(77)
         env.rayGunsOnScreen = { [1] = 2 }
@@ -577,6 +577,140 @@ def test_another_file_of_the_same_name_is_not_it():
     assert blob is None and why == "/src/items/qilinQuest.lua was not loaded"
 
 
+# ------------------------------------------ a version of 2.5 that keeps some of it otherwise
+
+# Room FTXT, 23 December 2026: 2.5 had lost its rapid-fire Qilin, and with it five of the locals
+# above. Nothing at all was handed over for that, and the simulation server built 1-2 and 1-3 from
+# a starting area it had rolled itself.
+QILIN_SINCE = """
+local questRockWasHeld = false
+local function captureQuestCarryBeforeScreenChange()
+    if rockOnScreen ~= nil then
+        questRockWasHeld = rockOnScreen
+    end
+end
+local function initialize(game)
+    set_callback(captureQuestCarryBeforeScreenChange, ON.PRE_LOAD_SCREEN)
+end
+qilinProbe = {
+    track = function() end, leave = captureQuestCarryBeforeScreenChange,
+    get = function() return questRockWasHeld end,
+}
+return initialize
+"""
+SINCE = {**ITEM_FILES, ITEMS + "qilinQuest.lua": QILIN_SINCE}
+
+
+def capture_what_there_is(rt):
+    blob, info, lacking = rt.eval("control.captureRun(true)")
+    assert blob is not None, info
+    return blob, [lacking[i] for i in range(1, len(lacking) + 1)] if lacking is not None else []
+
+
+def test_the_server_gets_what_there_is_of_the_run():
+    """The simulation server's way back (serverReturn): its floor is compared with the players'
+    before it counts for anything, so what can be handed over is."""
+    host, server = host_leaving_the_transition(SINCE), machine(SINCE)
+    server.execute("env.sp25.probeGame().sp25World = 3")
+    blob, lacking = capture_what_there_is(host)
+    assert lacking == ["/src/items/qilinQuest.lua:%s was not found" % name for name in (
+        "rapidQilinStates", "rapidQilinUid", "rapidQilinHealth", "rapidQilinTransitionPending",
+        "rapidQilinRestoreFrames")]
+    what = apply(server, blob)
+    assert what == "world 7, 14 run values, 2 carried custom item(s), 13 of its own (5 more were not found)"
+    assert to_py(game_of(server)["globalState"]) == to_py(game_of(host)["globalState"])
+    assert game_of(server)["sp25World"] == 7
+    assert server.eval("env.qilinProbe.get()") is True
+    assert to_py(server.eval("env.rayGunProbe.get()")) == {1: {"shots_left": 2}}
+    assert server.eval("env.climbersProbe.get().saved_count") == 1
+    assert server.eval("control.runDigest()") == host.eval("control.runDigest()")
+
+
+def test_with_all_of_it_there_it_is_the_same_as_ever():
+    host = host_leaving_the_transition()
+    blob, lacking = capture_what_there_is(host)
+    assert lacking == [] and blob == capture(host)
+
+
+def test_a_returning_player_still_gets_all_of_it_or_none():
+    rt = host_leaving_the_transition(SINCE)
+    blob, why = rt.eval("control.captureRun()")
+    assert blob is None and why == "/src/items/qilinQuest.lua:rapidQilinStates was not found"
+    assert rt.eval("control.runSupported()") == (False, why)
+
+
+@pytest.mark.parametrize("change, lost", [
+    ({CLIMBERS_FILE: CLIMBERS.replace("cleanup-climberchainquest@NOT-Summit", "cleanup-renamed")},
+     ["the hook cleanup-climberchainquest@NOT-Summit was not found"]),
+    ({ITEMS + "crystalUdjatQuest.lua": None}, ["/src/items/crystalUdjatQuest.lua was not loaded"]),
+    ({ITEMS + "qilinQuest.lua": QILIN_SINCE.replace("local function initialize(game)", """
+local function holder(questRockWasHeld) return function() return questRockWasHeld end end
+local held = holder(true)
+local function initialize(game)
+    held()""")}, ["/src/items/qilinQuest.lua:questRockWasHeld is not one local"]),
+])
+def test_whatever_else_is_not_there_costs_no_more_than_itself(change, lost):
+    items = {name: src for name, src in {**SINCE, **change}.items() if src is not None}
+    host, server = host_leaving_the_transition(items), machine(items)
+    blob, lacking = capture_what_there_is(host)
+    assert [why for why in lacking if "rapidQilin" not in why] == lost
+    apply(server, blob)
+    assert to_py(game_of(server)["globalState"]) == to_py(game_of(host)["globalState"])
+    assert to_py(server.eval("env.rayGunProbe.get()")) == {1: {"shots_left": 2}}
+
+
+def test_a_local_that_could_mean_two_is_not_written_to():
+    items = {**SINCE, ITEMS + "qilinQuest.lua": QILIN_SINCE.replace("local function initialize(game)", """
+local function holder(questRockWasHeld) return function() return questRockWasHeld end end
+local held = holder("mine")
+twoProbe = held
+local function initialize(game)
+    held()""")}
+    host, server = host_leaving_the_transition(SINCE), machine(items)
+    apply(server, capture_what_there_is(host)[0])
+    assert server.eval("env.twoProbe()") == "mine" and server.eval("env.qilinProbe.get()") is False
+    assert to_py(game_of(server)["globalState"]) == to_py(game_of(host)["globalState"])
+
+
+@pytest.mark.parametrize("gone, why", [
+    ("env.Sp25GameClass = nil; for id in pairs(callbacks) do callbacks[id] = nil end", "its game was not found"),
+    ("env.sp25.probeGame().globalState = nil", "it has no run state yet"),
+    ("env.CustomEntities = nil", "its custom item lists were not found"),
+])
+def test_without_the_run_itself_there_is_nothing_to_hand_over_either_way(gone, why):
+    rt = machine(SINCE)
+    rt.execute(gone)
+    blob, said = rt.eval("control.captureRun(true)")[:2]
+    assert blob is None and said == why
+
+
+def test_what_did_not_come_stays_as_it_is_here():
+    host, server = host_leaving_the_transition(SINCE), machine()
+    server.execute("env.qilinProbe.setHealth(9)")
+    what = apply(server, capture_what_there_is(host)[0])
+    assert what.endswith("13 of its own")
+    assert to_py(server.eval("env.qilinProbe.get()"))["rapidQilinHealth"] == 9
+    assert to_py(server.eval("env.qilinProbe.get()"))["questRockWasHeld"] is True
+
+
+def test_a_whole_record_that_lacks_one_is_not_put_in():
+    host, back = host_leaving_the_transition(), returning_player()
+    name, text = capture(host).split(";", 1)
+    data = host.eval("Determinism.decodeRun")(text)[0]
+    data["ml"]["/src/items/wormMeat.lua:wormMeatWasHeld"] = None
+    ok, why = back.eval("control.applyRun")(name + ";" + host.eval("Determinism.encodeRun")(data)[0])
+    assert ok is False and why == "/src/items/wormMeat.lua:wormMeatWasHeld did not come with it"
+    assert game_of(back)["sp25World"] == 1, "nothing was touched"
+
+
+def test_what_was_handed_over_whole_is_not_put_in_by_halves():
+    """A record that says nothing of anything missing, on a machine that lacks some of it."""
+    host, back = host_leaving_the_transition(), machine(SINCE)
+    ok, why = back.eval("control.applyRun")(capture(host))
+    assert ok is False and why == "/src/items/qilinQuest.lua:rapidQilinStates was not found"
+    assert game_of(back)["sp25World"] == 1, "nothing was touched"
+
+
 def test_a_run_state_this_build_did_not_write_is_not_applied():
     host, back = host_leaving_the_transition(), returning_player()
     name, text = capture(host).split(";", 1)
@@ -726,8 +860,8 @@ def test_quotes_and_backslashes_do_not_grow_on_the_wire():
 
 
 def test_it_survives_the_wire():
-    """The state rides the host's foldstate event as a string inside JSON, through the
-    server."""
+    """The state rides the host's `simrun` and `runpart` events as a string inside JSON, through
+    the server."""
     host = host_in_a_run()
     blob = capture(host)
     wire = host.eval("Json.encode")(host.eval("function(b) return { st = { mod = { p = b } } } end")(blob))

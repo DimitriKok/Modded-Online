@@ -282,15 +282,283 @@ def test_outside_a_run_the_clock_still_advances():
     assert seen == sorted(seen) and seen[-1] > seen[0]
 
 
-# ----------------------------------------------------------------- the callbacks
+def frames(rt, *times):
+    """The floor is played: one GAMEFRAME for each of these times of the run. Returns what the mod is told at each."""
+    out = []
+    for t in times:
+        rt.execute(f"timeTotal = {t}")
+        rt.eval("fire")(rt.eval("ON.GAMEFRAME"))
+        out.append(int(rt.eval("env.get_frame()")))
+    return out
 
-def test_render_rate_callbacks_are_moved_to_the_simulated_rate():
+
+def loads(rt, to, *, generation=True, seen=None, late=False):
+    """The way to a floor, on which the run's time is `to` from its load on. late: only as it is built. We put it there ourselves then (applyStateSync in EventSync)."""
+    for event, at in (("LOADING", None), ("LOADING", None), ("PRE_LOAD_SCREEN", None if late else to), ("PRE_LEVEL_GENERATION", to), ("LOADING", to), ("LOADING", to)):
+        if at is not None:
+            rt.execute(f"timeTotal = {at}")
+        if event != "PRE_LEVEL_GENERATION" or generation:
+            rt.eval("fire")(rt.eval(f"ON.{event}"))
+        if seen is not None:
+            seen.append(int(rt.eval("env.get_frame()")))
+
+
+@pytest.mark.parametrize("event", ["LOADING", "PRE_LOAD_SCREEN", "PRE_LEVEL_GENERATION", "GAMEFRAME"])
+def test_every_step_of_a_load_has_the_time_of_that_moment(event):
+    """Wherever the game puts the run's time back to 0, the next callback of the mod hears of it, and not a later one."""
     rt = runtime()
     sandbox(rt)
+    frames(rt, 300)
+    rt.execute("timeTotal = 0")
+    rt.eval("fire")(rt.eval(f"ON.{event}"))
+    assert int(rt.eval("env.get_frame()")) == 301
+
+
+def ms(rt):
+    return float(rt.eval("env.get_ms()")) * 60 / 1000
+
+
+@pytest.mark.parametrize("to", [0, 777, 20_000])
+@pytest.mark.parametrize("generation", [True, False])
+def test_every_game_goes_to_the_number_that_is_named_and_on_from_there(to, generation):
+    """However long each of them has been played before, how many frames of the old floor it plays on the way, and what the run's time is on the floor that they all load: 0 on
+    a run's first, any on one that is loaded again. Without PRE_LEVEL_GENERATION it is told as that floor begins (EventSync.onGateEngaged)."""
+    told, own = [], []
+    for before, on_the_way, late in ((3, 0, False), (4321, 1, True), (250, 40, False), (250, 40, True)):
+        rt = runtime()
+        sandbox(rt)
+        frames(rt, before)
+        was = ms(rt)
+        rt.execute("Determinism.clockTo(5000, 'a test')")
+        seen = [int(rt.eval("env.get_frame()"))]
+        seen += frames(rt, *range(before + 1, before + 1 + on_the_way))
+        loads(rt, to, generation=generation, seen=seen, late=late)
+        assert set(seen) == {5000}
+        assert ms(rt) == pytest.approx(was), "get_ms has jumped"
+        if not generation:
+            rt.execute("Determinism.clockGoesOn()")
+        told.append(frames(rt, *range(to + 1, to + 50)))
+        own.append(ms(rt) - was)
+    assert told == [list(range(5001, 5050))] * 4
+    assert own == pytest.approx([49] * 4)
+
+
+def test_it_goes_there_even_if_it_was_further():
+    """To be the same comes first. (The relay names one that nobody has reached: tests/test_relay_clock.py.)"""
+    rt = runtime()
+    sandbox(rt)
+    frames(rt, 9000)
+    was = ms(rt)
+    rt.execute("Determinism.clockTo(5000, 'a test')")
+    loads(rt, 0)
+    assert frames(rt, 1, 2) == [5001, 5002] and ms(rt) == pytest.approx(was + 2)
+
+
+def test_a_number_as_json_may_have_it():
+    rt = runtime()
+    sandbox(rt)
+    rt.execute("Determinism.clockTo(5000.0, 'a test')")
+    assert str(rt.eval("env.get_frame()")) == "5000"
+    for nothing in ("'x'", "{}", "0/0", "1.5"):
+        rt.execute(f"Determinism.clockTo({nothing}, 'a test')")
+        assert str(rt.eval("env.get_frame()")) == "5000"
+
+
+def test_a_relay_that_names_none():
+    """One before 1.0.40. Each game goes on from its own then. A floor that is loaded again puts the run's time to where it was as they all came to it: that is no new run, and until
+    dev138 `get_frame` and `get_ms` went on by the whole run's time there."""
+    rt = runtime()
+    sandbox(rt)
+    frames(rt, *range(6000, 6010))
+    was = ms(rt)
+    rt.execute("Determinism.clockTo(nil, 'a test')")
+    loads(rt, 5500)
+    assert frames(rt, 5501, 5502) == [6010, 6011]
+    assert ms(rt) == pytest.approx(was + 2)
+
+
+@pytest.mark.parametrize("raw", [0, 6500])
+def test_a_floor_that_is_never_reached(raw):
+    """The run is over before it is there. The clock goes on in the camp, or wherever this game is."""
+    rt = runtime()
+    rt.execute("playing = true")
+    sandbox(rt, active=rt.eval("function() return playing end"))
+    frames(rt, 6000)
+    was = ms(rt)
+    rt.execute("Determinism.clockTo(9000, 'a test')")
+    rt.eval("fire")(rt.eval("ON.LOADING"))
+    rt.execute("playing = false")
+    first, second, third = frames(rt, raw, raw + 1, raw + 2)
+    assert 9000 <= first and (second, third) == (first + 1, first + 2)
+    assert was <= ms(rt) == pytest.approx(was + third - 9000)
+
+
+@pytest.mark.parametrize("by", [-37, 20])
+@pytest.mark.parametrize("named", [True, False])
+def test_the_runs_time_is_put_right(by, named):
+    """At a door, on a game whose party was through the last one before the others' or after them (EventSync, tbar.timeIs). That is no new run: the count goes along, so it is the others'
+    again, and `get_ms` does not jump. (dev139)"""
+    rt = runtime()
+    sandbox(rt)
+    frames(rt, 100)
+    if named:
+        rt.execute("Determinism.clockTo(5000, 'a test')")
+        loads(rt, 0)
+    at, was = frames(rt, *range(101, 401))[-1], ms(rt)
+    rt.execute(f"timeTotal = {400 + by}; Determinism.timeIs({400 + by})")
+    assert int(rt.eval("env.get_frame()")) == at + by and ms(rt) == pytest.approx(was)
+    loads(rt, 400 + by)
+    assert frames(rt, 401 + by, 402 + by) == [at + by + 1, at + by + 2] and ms(rt) == pytest.approx(was + 2)
+    loads(rt, 0)  # a new run after that
+    assert frames(rt, 1) == [at + by + 4] and ms(rt) == pytest.approx(was + 4)
+
+
+def test_that_time_is_put_right_while_the_count_stands():
+    """The room has begun another run meanwhile. The number that was named for that one stays."""
+    rt = runtime()
+    sandbox(rt)
+    frames(rt, 900)
+    was = ms(rt)
+    rt.execute("Determinism.clockTo(5000, 'a test'); timeTotal = 880; Determinism.timeIs(880)")
+    assert int(rt.eval("env.get_frame()")) == 5000 and ms(rt) == pytest.approx(was)
+    loads(rt, 0)
+    assert frames(rt, 1, 2) == [5001, 5002] and ms(rt) == pytest.approx(was + 2)
+    runtime().execute("Determinism.timeIs(5)")  # (nobody has a hosted mod)
+
+
+def test_a_second_run_before_the_first_floor_is_there():
+    rt = runtime()
+    sandbox(rt)
+    frames(rt, 100)
+    was = ms(rt)
+    rt.execute("Determinism.clockTo(5000, 'a test')")
+    rt.eval("fire")(rt.eval("ON.LOADING"))
+    rt.execute("Determinism.clockTo(5600, 'a test')")
+    loads(rt, 0)
+    assert frames(rt, 1, 2) == [5601, 5602] and ms(rt) == pytest.approx(was + 2)
+
+
+@pytest.mark.parametrize("asks", [True, False])
+def test_what_it_is_told_does_not_depend_on_what_it_has_asked_before(asks):
+    """The run's time goes on somewhere in the middle of an update. A mod that was asking in pictures was told the number from before that for the rest of it, and one that was not
+    the number after it."""
+    rt = runtime()
+    sandbox(rt)
+    told = []
+    for t in range(1, 30):
+        if asks:
+            rt.eval("env.get_frame()")  # (a picture)
+        rt.execute(f"timeTotal = {t}")
+        told.append(int(rt.eval("env.get_frame()")))  # (a hook of the mod's on something in the world)
+        rt.eval("fire")(rt.eval("ON.GAMEFRAME"))
+        assert int(rt.eval("env.get_frame()")) == t
+    assert told == list(range(29))
+
+
+def test_how_long_the_last_run_was_does_not_depend_on_when_it_last_asked():
+    ends = []
+    for asked in (True, False):
+        rt = runtime()
+        sandbox(rt)
+        for t in range(1, 400):
+            rt.execute(f"timeTotal = {t}")
+            rt.eval("fire")(rt.eval("ON.GAMEFRAME"))
+            if asked or t < 100:
+                rt.eval("env.get_frame()")
+        loads(rt, 0)
+        ends.append(int(rt.eval("env.get_frame()")))
+    assert ends[0] == ends[1] == 400
+
+
+def test_all_hosted_mods_have_the_same_clock():
+    rt = runtime()
+    sandbox(rt)
+    frames(rt, 300)
+    rt.execute("""
+        rt = setmetatable({}, { __index = _G })
+        inRun = false -- (then it goes by its own count)
+        Determinism.install(rt, {})
+        inRun = true
+    """)
+    assert rt.eval("rt.get_frame() == env.get_frame()") is True
+    rt.execute("Determinism.clockTo(5000, 'a test')")
+    loads(rt, 0)
+    assert frames(rt, 1, 2) == [5001, 5002]
+    assert rt.eval("rt.get_frame() == env.get_frame() and rt.get_ms() == env.get_ms()") is True
+    rt.execute("inRun = false")
+    before = int(rt.eval("env.get_frame()"))
+    for _ in range(3):
+        rt.eval("fire")(rt.eval("ON.GAMEFRAME"))
+    assert int(rt.eval("env.get_frame()")) <= before + 4, "each of them has counted that frame"
+
+
+def test_nobody_to_tell_it():
+    rt = runtime()
+    assert rt.eval("Determinism.clockNow()") is None
+    rt.execute("Determinism.clockTo(5000, 'a test'); Determinism.clockGoesOn()")
+    sandbox(rt)
+    assert int(rt.eval("Determinism.clockNow()")) == 0
+
+
+@pytest.mark.parametrize("where", ["playing", "standing"])
+def test_a_checkpoint_has_all_of_the_clock(where):
+    """...whatever happens after it, a new run too. And it is a copy."""
+    def told(rt):
+        out = [int(rt.eval("env.get_frame()")), round(ms(rt), 3)]
+        if where == "standing":
+            loads(rt, 40)
+        return [*out, *frames(rt, 41, 42), round(ms(rt), 3)]
+
+    answers = []
+    for back in (False, True):
+        rt = runtime()
+        control = sandbox(rt)
+        frames(rt, 900)
+        rt.execute("Determinism.clockTo(5000, 'a test')")
+        loads(rt, 30)
+        frames(rt, *range(31, 41))
+        if where == "standing":
+            rt.execute("Determinism.clockTo(7000, 'a test')")
+            rt.eval("fire")(rt.eval("ON.LOADING"))
+        kept = control.clockState()
+        if back:
+            frames(rt, *range(41, 60))
+            rt.execute("Determinism.clockTo(12000, 'a test')")
+            loads(rt, 0)
+            frames(rt, 1, 2, 3)
+            if where == "playing":
+                rt.execute("Determinism.clockTo(13000, 'a test')")
+            rt.execute("timeTotal = 40")  # (the engine's save)
+            control.setClockState(kept)
+        answers.append(told(rt))
+    assert answers[0] == answers[1]
+
+
+def test_the_log_says_where_it_went():
+    rt = runtime()
+    sandbox(rt)
+    rt.execute("said = {}; DesyncLog = { event = function(...) said[#said + 1] = string.format(...) end }")
+    frames(rt, 700)
+    for n in ("5000", "300", "nil"):
+        rt.execute(f"Determinism.clockTo({n}, 'a run begins')")
+    assert list(rt.eval("said").values()) == [
+        "the mods' count of frames, a run begins: 5000 on every game. Here it was at 700",
+        "the mods' count of frames, a run begins: 300 on every game. Here it was at 5000, SO IT GOES BACK",
+        "the mods' count of frames, a run begins: the relay names none, so ours goes on from 300",
+    ]
+
+
+# ----------------------------------------------------------------- the callbacks
+
+def test_a_callback_for_on_frame_stays_one():
+    """It follows the floor's own time already. Until dev137 it was moved to ON.GAMEFRAME, which also comes where there is no floor (tests/test_frame_on_floors.py)."""
+    rt = runtime()
+    sandbox(rt)
+    before = [int(e["id"]) for e in rt.eval("registered").values()]
     rt.execute("env.set_callback(function() end, ON.FRAME)")
     ids = [int(e["id"]) for e in rt.eval("registered").values()]
-    assert int(rt.eval("ON.FRAME")) not in ids
-    assert ids.count(int(rt.eval("ON.GAMEFRAME"))) >= 1
+    assert ids.count(int(rt.eval("ON.FRAME"))) == before.count(int(rt.eval("ON.FRAME"))) + 1
+    assert ids.count(int(rt.eval("ON.GAMEFRAME"))) == before.count(int(rt.eval("ON.GAMEFRAME")))
 
 
 def test_post_generation_hooks_are_anchored_to_the_floor_not_to_hook_order():

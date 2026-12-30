@@ -1,23 +1,19 @@
--- Modded Online (LOADER BUILD) — self-hosted online play for scriptable mods.
+-- Modded Online — online co-op for Spelunky 2 with script mods.
 --
--- Forked from 1.0.22 / determinism shim v28 to build one change: stop injecting a
--- determinism payload into other packs' main.lua, and run their Lua inside THIS
--- state instead, against an environment we construct. Read LOADER.md first — it is
--- the whole brief, including the facts the approach rests on and what must not
--- regress. src/modHost.lua is the path; the injector it replaced was deleted in
--- 2.0.0-dev42, once the loader had carried real runs.
+-- It runs the Lua of other mods inside THIS state, against an environment that it builds
+-- (src/modHost.lua), and never changes their files. LOADER.md is the brief for that: the
+-- facts it rests on, and what must not regress. AGENTS.md is where to start for all the rest.
 --
--- This build is listed in load_order.txt as DISABLED on purpose. Two enabled copies
--- would both bind the UDP port, both register every callback, and PackDir() would
--- resolve to whichever the load order reached first.
+-- Only one copy may be enabled. Two would do everything twice, and PackDir() would resolve
+-- to whichever the load order reached first.
 
 meta = {
-    name = "Modded Online (loader build)",
-    version = "2.0.0-dev86",
-    description = "Play scriptable mods together via a self-hosted server",
+    name = "Modded Online",
+    version = "2.0.0-dev139",
+    description = "Online co-op with your script mods",
     author = "EatYoCake + DoctorPuppy",
     online_safe = false, -- not for the *official* online — that's the point
-    unsafe = true,       -- udp_listen/udp_send and settings persistence need unsafe mode
+    unsafe = true,       -- the network, and files for the settings and logs
 }
 
 -- ------------------------------------------------------------- screen messages
@@ -25,9 +21,9 @@ meta = {
 -- Every print() lands at the top left of the screen. Ours are diagnostics (setup
 -- reports, hosting summaries, error traces), and a hosted mod's own debug prints
 -- arrive the same way: it runs in this Lua state, so its `print` is ours. They show
--- only with SETTINGS > ENABLE DEBUG MESSAGES on (`Network.config.debugMessages`),
--- or with MO_DEBUG set from the console. The diagnostics still reach the desync log
--- and the boot log either way.
+-- only with SETTINGS > ENABLE DEBUG MESSAGES on (`Network.config.debugMessages`), or
+-- with a global MO_DEBUG in this state (the game's console has one of its own). The
+-- diagnostics still reach the desync log and the boot log either way.
 --
 -- Installed FIRST, before anything can print. The setting is not known until
 -- netCore has loaded config.json, so lines printed before then are held, and
@@ -183,14 +179,42 @@ local MODULES = {
     -- (eventSync: its load-screen and generation work comes before the hosted mod's,
     -- in every pass), and before modHost, which installs them into every sandbox.
     "src.determinism",
+    -- What textures look like, for games that number them otherwise. Before modHost, which
+    -- hands the global it replaces to the hosted mods.
+    "src.skins",
     "src.json",
     "src.netCore",
     "src.desyncLog",
+    -- The pet and the save that a run's floors are built from. Before saveShare, which has it
+    -- give the player's own back first.
+    "src.house",
     -- Before packSetup, which seeds through it, and before modHost, whose
     -- requestedPacks() the SYNC SAVE DATA button reads.
     "src.saveShare",
     "src.inputSync",
     "src.eventSync",
+    -- The simulation server's way back into a run at a later floor (dev125). After
+    -- eventSync: its load and generation work goes after that module's.
+    "src.serverReturn",
+    -- A player comes into a run at a door (dev131). After serverReturn, whose hand-over of a
+    -- run it uses.
+    "src.joins",
+    -- Says in the log how the game draws the health and items (dev126). Reads only.
+    "src.hudWatch",
+    -- The snapshot experiment (mo_snapshot.on, SNAPSHOT_EXPERIMENT.md). Inert without
+    -- the flag. After inputSync, whose gate hands it the update first and whose
+    -- ordered tail it registers on.
+    "src.snapshotProbe",
+    -- The entity hooks of every script here, set right across a load (dev102). Inert
+    -- until rollback installs it; before rollback, which does.
+    "src.entityHooks",
+    -- A hosted mod's own Lua state, kept by every save and put back by every load
+    -- (dev103). Inert until rollback captures; before rollback, which does.
+    "src.hostedState",
+    -- Rollback (mo_rollback.on, PHASE2_3.md): checkpoints, replays, the self-test.
+    -- Inert without the flag. After inputSync and eventSync, whose state it keeps,
+    -- and after snapshotProbe, whose world capture the self-test compares with.
+    "src.rollback",
     -- desync logs to the server's Discord, for players who opted in
     "src.logShip",
     -- The menu probe (mo_menuprobe.on), first of the menu modules so its PRE_UPDATE
@@ -227,18 +251,18 @@ bootStep("all modules loaded")
 FlushHeldMessages()
 
 -- Two enabled copies of Modded Online is a configuration nothing downstream can
--- survive: both bind the UDP port, both register every callback, and PackDir()
--- resolves to whichever the load order reached first. It is an easy state to end up
--- in -- install the loader build without disabling the one already there -- and it
--- looks from the outside like the new build simply crashing on boot.
+-- survive: both register every callback, and PackDir() resolves to whichever the load
+-- order reached first. It is an easy state to end up in -- install a new version
+-- without disabling the one already there -- and it looks from the outside like the
+-- new build simply crashing on boot.
 bootStep("checking for a second Modded Online")
 if Network ~= nil and Network.enabledScriptPacks ~= nil then
     for _, name in ipairs(Network.enabledScriptPacks()) do
         if name:lower():find("modded", 1, true) ~= nil
             and name:lower():find("online", 1, true) ~= nil then
             pcall(alwaysPrint, "[ModdedOnline] '" .. name .. "' is ALSO enabled. Two copies"
-                .. " of Modded Online cannot run together -- both bind the same UDP"
-                .. " port and register every callback twice. Disable one in Modlunky.")
+                .. " of Modded Online cannot run together -- everything would happen"
+                .. " twice. Disable one in Modlunky.")
             bootStep("WARNING: a second Modded Online is enabled: " .. name)
         end
     end
@@ -302,15 +326,20 @@ else
         ModHost.onProgress = function(_, path)
             bootStep("  " .. packDir .. ": " .. tostring(path))
         end
-        SafeCall("modHost:hostOne", ModHost.hostOne, packDir)
+        local report = SafeCall("modHost:hostOne", ModHost.hostOne, packDir)
         ModHost.onProgress = nil
-        bootStep("hosted " .. packDir)
+        if SaveShare ~= nil and SaveShare.noteHosted ~= nil then
+            SafeCall("saveShare:noteHosted", SaveShare.noteHosted, packDir, report)
+        end
+        local fault = ModHost.faults[packDir]
+        bootStep((fault ~= nil and "NOT HOSTED, it stopped with an error: " .. packDir .. ": " .. fault)
+            or (report ~= nil and "hosted " or "NOT hosted in this start: ") .. packDir)
     end
 end
 
 -- The window in which a fresh run's QUEST_FLAG.RESET is shown to the hosted mods
--- (see EventSync.showRunReset), and the end of a fold-in floor's load (see "bringing
--- a player back" in eventSync.lua). Both must run AFTER the hosted mods' own
+-- (see EventSync.showRunReset), and the end of the load with which a game comes into a
+-- run that is on (see serverReturn.lua). Both must run AFTER the hosted mods' own
 -- PRE_LOAD_SCREEN / PRE_LEVEL_GENERATION callbacks and before the engine's load.
 -- Overlunky fires callbacks in id-hash order, not registration order (HANDOFF section
 -- 17), so since dev86 these are tails of the ordered passes (determinism.lua, "the
@@ -318,6 +347,10 @@ end
 if EventSync ~= nil and EventSync.installRunResetWindow ~= nil then
     bootStep("eventSync: run start window for the hosted mods")
     SafeCall("main/installRunResetWindow", EventSync.installRunResetWindow)
+end
+if ServerReturn ~= nil and ServerReturn.installTail ~= nil then
+    bootStep("serverReturn: the end of the load screen's callbacks")
+    SafeCall("main/serverReturnTail", ServerReturn.installTail)
 end
 
 -- A probe over the journal-chapter load, armed by mo_trace.on, mo_journalprobe.on
@@ -329,22 +362,18 @@ if ModHost ~= nil and ModHost.installJournalProbe ~= nil then
     SafeCall("main/installJournalProbe", ModHost.installJournalProbe)
 end
 
--- If the last session ended while borrowing a room host's save -- left cleanly,
--- crashed, or simply closed -- the files were put back when src.saveShare loaded,
--- but the MOD was handed its save data by Playlunky before any of our Lua ran and
--- is still holding the host's state. Re-run its loader from the restored file,
--- here, because this is the first moment the mod exists to be re-run.
-if SaveShare ~= nil and SaveShare.finishStartupRestore ~= nil then
-    bootStep("saveShare: finishing any restore from the last session")
-    SafeCall("main/finishStartupRestore", SaveShare.finishStartupRestore)
+-- The ticks may have changed since the last start, and with them whose savegame.sav the game should have.
+-- After hosting, which shows which mods keep progress, and before the first update, in which they load it.
+if SaveShare ~= nil and SaveShare.settle ~= nil then
+    bootStep("saveShare: the progress of the mods that are ticked")
+    SafeCall("main/settleProgress", SaveShare.settle)
 end
 
--- ...and seed anything the pack is simply missing. packSetup only seeds when it
--- APPLIES, so a mod armed under an older build never got its save files at all --
--- which is how a peer came to borrow with nothing of its own to give back.
-if SaveShare ~= nil and SaveShare.seedHosted ~= nil then
-    bootStep("saveShare: seeding any missing save files")
-    SafeCall("main/seedHosted", SaveShare.seedHosted)
+-- The game has gone through its first screens without us, and the ticked mods with it. What they do at the very first of them is done
+-- now (see "the start of the game that a hosted mod has missed" in src/modHost.lua).
+if ModHost ~= nil and ModHost.missedStart ~= nil then
+    bootStep("modHost: what the ticked mods do at the game's first screen")
+    SafeCall("main/missedStart", ModHost.missedStart)
 end
 
 bootStep("READY")

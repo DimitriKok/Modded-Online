@@ -45,11 +45,15 @@ PackSetup = {
         return { "fyi.co-op-shared-camera", "fyi.hdmod", "fyi.randomizer" }
     end,
     optionKey = key,
+    plan = function(wanted) return wanted, {}, {}, nil end,
     migrate = function() return {} end,
     hasLeftovers = function() return false end,
     clear = function() return { changed = {}, steps = {} } end,
     setupProblems = function() return {} end,
     apply = function() error("install() re-applied a selection that had not changed") end,
+    refresh = function() return {}, false end,
+    isFresh = function() return false end,
+    lendPictures = function() return {} end,
 }
 options = { [key("fyi.hdmod")] = true }
 """
@@ -166,3 +170,23 @@ def test_undoing_the_setup_asks_for_a_restart():
     assert len(undo) == 1
     rt.execute("registered[%d].value()" % undo[0])
     assert int(rt.eval("restartAsked")) == 1
+
+
+def test_undoing_it_in_a_run_waits_for_the_end_of_it():
+    """As a tick does. Until dev132 it took the mod's files away from under the game that was playing with them."""
+    rt = restart_runtime()
+    rt.execute("""inRun, applied = true, {}
+        Network = { isInRun = function() return inRun end }
+        local apply = PackSetup.apply
+        PackSetup.apply = function(wanted) applied[#applied + 1] = table.concat(wanted, ",") return apply(wanted) end""")
+    rt.eval("SetupUI.install")()
+    undo = next(i for i in range(1, int(rt.eval("#registered")) + 1)
+                if str(rt.eval("registered[%d].name" % i)) == "mo_setup_clear")
+    rt.execute("registered[%d].value()" % undo)
+    for _ in range(60):
+        rt.execute("guiframe()")
+    assert int(rt.eval("#applied")) == 0 and int(rt.eval("restartAsked")) == 0
+    rt.execute("inRun = false")
+    for _ in range(60):
+        rt.execute("guiframe()")
+    assert [str(v) for v in rt.eval("applied").values()] == [""] and int(rt.eval("restartAsked")) == 1

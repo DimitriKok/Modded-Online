@@ -7,10 +7,9 @@ longer in the game, so `isWorldHost()` — which is `slot == runHostSlot` — wa
 false EVERYWHERE.
 
 Everything only the world host does then stopped: publishing the authoritative
-world/seed, and folding a late joiner in (`pollJoinAtTransition` returns at its
-first line unless you are the world host). So a rejoin worked when a NON-host had
-left, and hung forever when the HOST had left — the returning player sat in the
-lobby and was never put into the game.
+world/seed, and handing the run to somebody who comes into it (src/joins.lua). So a
+rejoin worked when a NON-host had left, and hung forever when the HOST had left — the
+returning player sat in the lobby and was never put into the game.
 
 Run:  python -m pytest tests/test_world_host_handoff.py -q
 """
@@ -24,6 +23,7 @@ import lupa
 PACK = pathlib.Path(__file__).resolve().parent.parent
 INPUT_SYNC = (PACK / "src" / "inputSync.lua").read_text(encoding="utf-8")
 EVENT_SYNC = (PACK / "src" / "eventSync.lua").read_text(encoding="utf-8")
+JOINS = (PACK / "src" / "joins.lua").read_text(encoding="utf-8")
 
 NL = chr(10)
 
@@ -38,6 +38,11 @@ def _slice(text: str, start: str, end: str, what: str) -> str:
 def lowest_active() -> str:
     return _slice(INPUT_SYNC, "function module.lowestActiveSlot()",
                   NL + "end" + NL, "lowestActiveSlot")
+
+
+def with_who_comes_in() -> str:
+    body = _slice(JOINS, "function module.lowest(lowest)", NL + "end" + NL, "Joins.lowest")
+    return body.replace("module.", "Joins.")
 
 
 def on_player_left() -> str:
@@ -57,6 +62,7 @@ notices = {}
 function toast(s) notices[#notices + 1] = s end
 function tallyRestartVotes() end
 
+Joins = { doors = {}, leftAgain = function() return false end }
 InputSync = {
     markGone = function(slot) goneSlots[slot] = {} end,
     lowestActiveSlot = function() return module.lowestActiveSlot() end,
@@ -70,7 +76,7 @@ function leave(slot) onPlayerLeftG({ slot = slot, name = "P" .. slot }) end
 def lua():
     rt = lupa.LuaRuntime(unpack_returned_tuples=True)
     rt.execute(ENV)
-    rt.execute(lowest_active())
+    rt.execute(lowest_active() + with_who_comes_in())
     # a chunk-local: export it from INSIDE its own chunk or nothing can call it
     rt.execute(on_player_left() + NL + "onPlayerLeftG = onPlayerLeft" + NL)
     return rt
@@ -99,7 +105,7 @@ def test_the_world_host_leaving_promotes_the_next_player():
     rt.eval("leave")(1)
     assert int(rt.eval("Network.runHostSlot")) == 2, (
         "world host stayed on a slot that had left, so no machine was the world "
-        "host and a late joiner could never be folded in"
+        "host and nobody could be let into the run"
     )
 
 
@@ -117,6 +123,19 @@ def test_promotion_walks_down_the_roster_as_hosts_keep_leaving():
     rt.eval("leave")(1)
     assert int(rt.eval("Network.runHostSlot")) == 2
     rt.eval("leave")(2)
+    assert int(rt.eval("Network.runHostSlot")) == 3
+
+
+def test_who_is_on_the_way_in_is_promoted_too_as_the_relay_counts_them():
+    """Slot 1 is let in at the door the others are at, and slot 2 leaves there. On a game that has
+    not been told of slot 1 in its own row of players yet it is the lowest one all the same."""
+    rt = lua()
+    rt.execute("""setRoster({[1] = 2, [2] = 3}); Network.runHostSlot = 2
+        Joins.doors[4] = { who = { [1] = {}, [4] = {} }, left = {} }""")
+    rt.eval("leave")(2)
+    assert int(rt.eval("Network.runHostSlot")) == 1
+    rt.execute("Joins.doors[4].left[1] = {}; Network.runHostSlot = 1")
+    rt.eval("leave")(1)
     assert int(rt.eval("Network.runHostSlot")) == 3
 
 

@@ -77,15 +77,11 @@ local digestResyncTimes = {}   -- get_ms of recent digest resyncs (circuit-break
 local digestGaveUp = false     -- too many resyncs: an unhealable divergence, stop warping
 local DIGEST_GIVEUP_WINDOW = 300000 -- 5 min
 local DIGEST_GIVEUP_COUNT = 6  -- >this many resyncs in the window = a persistent desync
-local joinPending = false      -- a readied late-joiner is waiting to be folded in
-                               -- at the next floor (mid-run join; host triggers it)
-local joinInit = false         -- one-shot: give a just-added late-joiner a living
-                               -- body on the next floor generation
 local moneyBaseline = {}       -- coopIndex -> money at this floor's engage (per-floor money reconcile)
 local moneyBaselineSeq = -1    -- lockstep seq the baseline belongs to (ignore stale packets)
 local trackedMoney = {}        -- coopIndex -> last live money seen IN a level; survives the
                                -- transition (where the live player is gone and the inventory
-                               -- struct is a STALE floor-start value) so a mid-run join snapshot
+                               -- struct is a STALE floor-start value) so a snapshot taken there
                                -- carries the money earned on the floor just finished
 
 -- Instant-restart plumbing. QUEST reset flag bit (QUEST_FLAG.RESET).
@@ -208,8 +204,10 @@ end
 --- suppression happens at execution time, not at booking time.
 local pendingMoWarp = nil
 
-local function moWarp(world, level, theme)
-    pendingMoWarp = { w = world, l = level, t = theme }
+--- @param run string? # a run begins with it: "camp" if everybody comes from there, else "again"
+--- @param clk any # where the hosted mods' count of frames goes with it, on every game (Determinism.clockTo)
+local function moWarp(world, level, theme, run, clk)
+    pendingMoWarp = { w = world, l = level, t = theme, run = run, clk = clk }
 end
 
 local function pollMoWarp()
@@ -221,12 +219,261 @@ local function pollMoWarp()
     end
     local dest = pendingMoWarp
     pendingMoWarp = nil
+    if SaveShare ~= nil then
+        SafeCall("saveShare:atOurWarp", SaveShare.atOurWarp) -- (what the mods are on, after a load that was waited for)
+    end
     suppressWarpUntil = get_ms() + 3000
     if dest.t == THEME.BASE_CAMP then
         -- stamp the provenance the death-screen guard needs: THIS camp trip is ours
         campWarpUntil = get_ms() + 3000
+    elseif Determinism ~= nil and Determinism.clockTo ~= nil then
+        SafeCall("determinism:clockTo", Determinism.clockTo, dest.clk, dest.run and "a run begins" or "into a floor of the run")
     end
     warp(dest.w, dest.l, dest.t)
+    local state = get_local_state()
+    dest.screen, dest.raised = state.screen_next, state.quest_flags & QUEST_RESET ~= 0
+    module.ownWarp = dest
+    -- A warp out of the camp raises that flag, and the hosted mods hear by it that a run begins (ON.RESET). One from a floor or the death screen does
+    -- not. Until dev135 only the mods of those who had pressed Instant Restart heard of it then, each at their own press. So we raise it until they
+    -- have heard it (holdForTheMods), and suppressRestartFade takes it down again.
+    if dest.run then
+        dest.tells, dest.updates, dest.waits = "not yet", 0, 0
+        state.quest_flags = state.quest_flags | QUEST_RESET
+    end
+end
+
+--- A run begins with a warp of ours, and the hosted mods have not heard of it yet. The scripts are told at the end of an update, and only if the flag is
+--- still up then. Overlunky's warp sets no time for the fade, so it may be that the floor is loaded in the very next update, which takes the flag down.
+--- So that one is held: the scripts are told at the end of it all the same.
+--- @return boolean? # true: the game is to wait for this update (inputSync's gate)
+function module.holdForTheMods()
+    local own = module.ownWarp
+    if own == nil or own.updates == nil or own.through then
+        return nil
+    end
+    own.updates = own.updates + 1
+    if own.tells ~= "not yet" or own.waits >= 3 then -- (never for long, should they not be told)
+        return nil
+    end
+    own.waits = own.waits + 1
+    return true
+end
+
+--- Is our last warp still on its way, and still wanted? One into a run is for as long as this game is in one, and one to the camp for as long as it is in none.
+--- @return boolean
+function module.warpIsUnderWay()
+    local own = module.ownWarp
+    return pendingMoWarp == nil and own ~= nil and not own.through and Network.isInRun() == (own.t ~= THEME.BASE_CAMP)
+end
+
+--- ...and has some script called it off? HDmod lets the floor fade in (`state.loading = FADE.IN`) as the player closes its book, and that is written over the fade of
+--- our warp, on that game alone. So the fade goes on where it was, before the game has seen anything of it if we can. (applyPendingWarp waits until the book is closed. The
+--- start of a run can't: in a menu that all have in common nobody can press anything once their run is over.) Until dev135 that game began the new run on the old floor, and
+--- whoever was on their way to the camp stayed where they were for good.
+--- @param state StateMemory
+function module.carryOn(state)
+    if not module.warpIsUnderWay() or state.loading == FADE.OUT or state.loading == FADE.LOAD then
+        return
+    end
+    local own = module.ownWarp
+    if own.again == nil and DesyncLog ~= nil then
+        DesyncLog.event("our own warp to %s-%s was called off by some script (screen=%s loading=%s). It goes on",
+            tostring(own.w), tostring(own.l), tostring(state.screen), tostring(state.loading))
+    end
+    own.again = true
+    module.keepOurWay(state)
+    state.loading = FADE.OUT
+end
+
+--- Whether the reset flag may still be our own warp's: until its screen is loaded and the flag
+--- has been seen down. From then on whatever raises it is a press. Until dev129 it was taken for
+--- ours for three seconds, and who pressed Instant Restart right after a floor had begun went to
+--- 1-1 alone, without a vote. (And how long the way there takes nobody can say: a book can stand before it, or this game hangs.)
+--- @param state StateMemory
+--- @return boolean
+function module.warpIsOurs(state)
+    if module.warpIsUnderWay() then
+        return true
+    elseif get_ms() >= suppressWarpUntil then
+        return false
+    end
+    local own = module.ownWarp
+    if own ~= nil and own.through and state.quest_flags & QUEST_RESET == 0
+        and (state.loading == FADE.NONE or state.loading == FADE.IN) then
+        suppressWarpUntil = 0
+        return false
+    end
+    return true
+end
+
+--- Is this game on its way to a floor of the run by a warp of our own, or about to be? A press does not take that back.
+--- @return boolean
+function module.onOurWay()
+    local own = pendingMoWarp or module.ownWarp
+    return Network.isInRun() and own ~= nil and not own.through and own.t ~= THEME.BASE_CAMP
+end
+
+--- Has this game got to a floor of the run by a warp of our own, and is no other one booked? The run has its first frame here only when that
+--- floor has faded in (`InputSync.hasStarted`).
+--- @return boolean
+function module.hasGotThere()
+    local own = module.ownWarp
+    return pendingMoWarp == nil and own ~= nil and own.through == true and own.t ~= THEME.BASE_CAMP
+end
+
+--- Where the game is on its way to: the screen, world, level and theme.
+--- @param state StateMemory
+--- @return integer[]
+function module.headingFor(state)
+    return { state.screen_next, state.world_next, state.level_next, state.theme_next }
+end
+
+--- Is the load that is under way, or about to come, that of our last warp? One to a floor of a run that is over for us by now may have been called off by some
+--- script, and nobody sees to it that that one goes on.
+--- @return boolean
+function module.loadIsOurs()
+    local own = module.ownWarp
+    return own ~= nil and not own.through and (own.run ~= nil or own.t == THEME.BASE_CAMP or Network.isInRun() or get_ms() < suppressWarpUntil)
+end
+
+--- The load of our own warp is here. (A warp waits for any other load to be over.)
+function module.isThrough()
+    local own = module.ownWarp
+    if own ~= nil then
+        own.through, own.tells = true, nil
+    end
+end
+
+--- @param state StateMemory
+--- @param to integer[] # as headingFor says it
+function module.goTo(state, to)
+    state.screen_next, state.world_next, state.level_next, state.theme_next = table.unpack(to)
+end
+
+--- Is that a way of the player's own, which we leave alone in the fade of a warp of ours? The main menu and the title are, as at any other time. So is the camp if
+--- the run is over for them that we were to lead them into. They were led onto its first floor then, in no run, and stayed there.
+--- @param screen integer
+--- @return boolean
+function module.isTheirWay(screen)
+    local own = module.ownWarp
+    return screen == SCREEN.MENU or screen == SCREEN.TITLE
+        or screen == SCREEN.CAMP and own ~= nil and own.run ~= nil and not Network.isInRun()
+end
+
+--- A warp of our own goes where it was to go, or to the floor that a mod has rolled for as it heard of the load (afterTheMods).
+--- @param state StateMemory
+function module.keepOurWay(state)
+    local own = module.ownWarp
+    if not module.isTheirWay(state.screen_next) then
+        module.goTo(state, own.to or { own.screen, own.w, own.l, own.t })
+    end
+end
+
+--- Something was pressed while the screen was fading out for a warp of our own, or the hosted mods have heard that a run begins again.
+--- @param state StateMemory
+function module.warpGoesOn(state)
+    state.quest_flags = state.quest_flags & ~QUEST_RESET
+    module.keepOurWay(state)
+end
+
+--- Where this machine is, in the terms a run start names it (dev89): "level" in a
+--- run (or on a floor out of one), "death" on the death screen a party wipe leaves,
+--- "camp" in the camp, "other" anywhere else. A room's simulation server only takes
+--- a run that starts from the screen it is on (run_start's `from`, see
+--- module.serverSitsOut and the relay's sim_fit): what Spelunky 2.5 does with a floor
+--- also depends on where the game has been. Room MQWI's server went from its death
+--- screen to the camp while the players Quick-Restarted from theirs, and built 1-2
+--- differently from the same seed and the same inputs.
+---
+--- `ahead`: during a screen load, the screen being loaded -- where a warp booked now
+--- runs from, since moWarp waits the load out. Without it, the screen still showing:
+--- a player's Quick Restart on the death screen starts a load to a floor, and we
+--- cancel that load.
+--- @param ahead boolean?
+--- @return "camp"|"death"|"level"|"other"
+function module.screenClass(ahead)
+    if runActive or Network.isInRun() then
+        return "level"
+    end
+    local state = get_local_state()
+    local screen = state.screen
+    if ahead and state.loading ~= FADE.NONE then
+        screen = state.screen_next
+    end
+    if screen == SCREEN.CAMP then
+        return "camp"
+    elseif screen == SCREEN.DEATH then
+        return "death"
+    elseif screen == SCREEN.LEVEL or screen == SCREEN.TRANSITION then
+        return "level"
+    end
+    return "other"
+end
+
+--- What somebody is told who asks for a run while one is on without them.
+--- @return string
+function module.runIsOn()
+    local joins, ready = Network.roomJoins, false
+    for _, player in ipairs(Network.lobbyPlayers) do
+        ready = ready or player.slot == Network.slot and player.ready == true
+    end
+    -- (in a private room, and with the run we were in, the camp is enough: announceLobbyReady. And what we have said is heard in a moment)
+    local comes = not ready and (myReady or Network.backFromRun == true or not Network.isPublicRoom())
+    if type(joins) ~= "table" then -- (nobody comes into this one)
+        return (ready or comes) and "A run is on. You're in the next one" or "A run is on. Enter a door to be in the next one"
+    end
+    for _, slot in ipairs(joins) do
+        comes = comes or slot == Network.slot
+    end
+    return comes and "A run is on. You come in at its next door"
+        or ready and "A run is on. You're in the next one"
+        or "A run is on. Enter a door to come into it"
+end
+
+--- Is a run on that this game has no part in, and never had? (The one that we have died in or left is none of those. On the others' games it
+--- may go on for a moment.)
+--- @return boolean
+function module.runWithoutUs()
+    return Network.roomStarted == true and not Network.isInRun() and (Network.otherRun ~= nil or Network.inputEpoch == nil)
+end
+
+module.withoutUsMs = nil -- since when it is so where we are (get_ms). 0: we have been told
+
+--- Say so, and go to the camp: that is where one comes in from. Whoever is on the death screen had their part in the run before, and is ready
+--- there as after a lost connection.
+function module.tellRunIsOn()
+    local state = get_local_state()
+    -- (whoever has pressed Quick Restart has that load ahead of them, and it is called off)
+    local screen = state.loading ~= FADE.NONE and state.screen_next == SCREEN.CAMP and SCREEN.CAMP or state.screen
+    if screen == SCREEN.DEATH then
+        Network.backFromRun = true
+    end
+    module.withoutUsMs = 0
+    toast(module.runIsOn())
+    if screen ~= SCREEN.CAMP then
+        moWarp(1, 1, THEME.BASE_CAMP)
+    end
+end
+
+--- The others are in a run without us: our line was gone as it began (the relay's gone_quiet), or we have come into the room since, or are back
+--- in it. We are told once. Not right away: the start may be on its way, with us in it, and so may be what says who can come in. Nor when we
+--- are on our way into it already.
+function module.pollRunWithoutUs()
+    if Network.isServer() or Network.phase ~= Network.PHASE.LOBBY or not module.runWithoutUs() then
+        module.withoutUsMs = nil
+        return
+    end
+    local state, since = get_local_state(), module.withoutUsMs
+    if since == 0 then
+        return
+    elseif Joins ~= nil and Joins.epoch ~= nil or state.loading ~= FADE.NONE
+        or state.screen ~= SCREEN.DEATH and state.screen ~= SCREEN.CAMP then
+        module.withoutUsMs = nil
+    elseif since == nil then
+        module.withoutUsMs = get_ms()
+    elseif get_ms() - since >= 2000 then
+        module.tellRunIsOn()
+    end
 end
 
 --- The character the given network slot picked for this run (ENT_TYPE).
@@ -250,22 +497,15 @@ local function clearRunState(reason)
         DesyncLog.event("run ending: %s", tostring(reason or "unspecified"))
     end
     runActive = false
-    -- hand the player their own pet preference back (defined later in this file)
-    if module.restorePetStyle ~= nil then
-        module.restorePetStyle()
+    if module.resetTransition ~= nil then
+        module.resetTransition()
     end
-    -- ...and their own save values, if a load was in flight when the run ended.
-    if module.releaseSaveSync ~= nil then
-        module.releaseSaveSync()
-    end
-    -- Forget whose values those WERE, as well as putting ours back. Releasing
-    -- without clearing left the previous host's `shortcuts`/`characters` sitting in
-    -- `saveSyncHost` for the rest of the session, so the first load of the NEXT run
-    -- -- in a different room, before that host's first broadcast arrives -- held a
-    -- player who has left to the progression of a player they are no longer playing
-    -- with. There is no version of that which is correct.
-    if module.forgetSaveSync ~= nil then
-        module.forgetSaveSync()
+    module.doorSeedOrdinal = nil
+    Network.serverFloors = false
+    Network.serverGear = false
+    Network.serverSupplies = false
+    if House ~= nil then
+        House.over() -- their own pet and save again
     end
     -- ...and forget which camp door this run began at. The adapters that recognised
     -- it re-apply their state on every generation while levelOrdinal is 0, so a hit
@@ -308,19 +548,12 @@ local function clearRunState(reason)
     menuSinceMs = nil
     deathRecoveryUntil = nil
     pendingMoWarp = nil
-    joinPending = false
-    joinInit = false
     moneyBaseline = {}
     moneyBaselineSeq = -1
     trackedMoney = {}
-    -- a fold-in belongs to the run it happened in (see "bringing a player back")
-    module.pendingRunState = nil
-    module.foldTail = nil
-    module.foldIn = nil
-    module.foldWait = nil
-    module.foldSendTail = false
-    module.foldFailed = {}
-    module.joinWaiting = {}
+    if Joins ~= nil then
+        Joins.reset() -- who was to come into it, or was on the way into it here
+    end
 end
 
 -- -------------------------------------------------------------- state sync
@@ -336,16 +569,17 @@ end
 --- Every field is pcall-guarded so an API difference degrades that field
 --- instead of the whole snapshot; identical degradation on every machine
 --- keeps it deterministic regardless.
---- @param withRunFlags boolean? # include quest/presence flags. ONLY a fresh
----   camp joiner needs them (they lack the run's progress). A resync participant
----   already has them, so the desync-resync path leaves them out — it was proven
----   without these, and overriding them there risks perturbing recovery.
+--- @param withRunFlags boolean? # include quest/presence flags. A floor that is sent
+---   again because it came out differently needs them (see broadcastFloorWarp). In the
+---   recovery from a stall everybody has them already, so that leaves them out — it was
+---   proven without these, and overriding them there risks perturbing it.
 local function captureStateSync(withRunFlags)
     local state = get_local_state()
     local snap = { meta = {}, pl = {} }
     pcall(function()
         snap.meta.lc = state.level_count
         snap.meta.tt = state.time_total
+        snap.meta.tl = state.time_last_level -- whoever is sent past a door has not got it (dev131)
         snap.meta.sa = state.shoppie_aggro
         snap.meta.sn = state.shoppie_aggro_next
         snap.meta.ma = state.merchant_aggro
@@ -353,12 +587,12 @@ local function captureStateSync(withRunFlags)
         snap.meta.ks = state.kali_status
         snap.meta.ka = state.kali_altars_destroyed
         -- run-progress flags that DRIVE generation (which quest NPCs / special
-        -- rooms have appeared, presence of outposts etc.). A mid-run JOINER (fresh
-        -- from the camp) lacks these so their floor generates differently — but
-        -- ONLY carry them for a join, never a resync (see the note above).
+        -- rooms have appeared, presence of outposts etc.). ONLY where a floor came out
+        -- differently, never for a stall (see the note above).
         if withRunFlags then
             snap.meta.qf = state.quest_flags
             snap.meta.pf = state.presence_flags
+            snap.meta.sh = state.money_shop_total
         end
     end)
     local coopSlots = Network.coopSlots or {}
@@ -374,7 +608,12 @@ local function captureStateSync(withRunFlags)
                 -- transition the struct is a stale floor-start value (missing the
                 -- floor just finished). The live override below still wins when a
                 -- live player is present (in-level resync).
-                entry.mo = trackedMoney[coopIndex] or inv.money
+                -- Never in a level: what was tracked of somebody who died on an earlier
+                -- floor is in collected_money_total by now, and would count twice (dev129).
+                entry.mo = state.screen ~= SCREEN.LEVEL and trackedMoney[coopIndex] or inv.money
+                if withRunFlags then
+                    entry.ct = inv.collected_money_total -- what they found on the floors before
+                end
                 entry.po = inv.poison_tick_timer
                 -- coffin revival ORDER: unsynced, two machines can revive DIFFERENT
                 -- slots from the same coffin (see normalizeCoffinTargets)
@@ -393,8 +632,12 @@ local function captureStateSync(withRunFlags)
                 entry.up = ups
             end)
             -- the engine only refreshes that snapshot at level boundaries;
-            -- live entities carry anything gained or lost since — let them
-            -- overrule the stale copy where they exist
+            -- the live entity carries what was used or gained since — let it
+            -- overrule the stale copy in what is counted. What somebody holds, rides
+            -- or wears stays what they came to this floor with: the engine wrote that
+            -- itself, and with the live ones a partner in their arms or something on
+            -- their back would go in there or be left out (dev129: until then none of
+            -- it ever arrived, see elixir_buff in applyStateSync).
             local player = get_player(coopIndex, false)
             if player ~= nil then
                 pcall(function() entry.hp = player.health end)
@@ -403,41 +646,6 @@ local function captureStateSync(withRunFlags)
                     entry.bo = player.inventory.bombs
                     entry.ro = player.inventory.ropes
                     entry.mo = player.inventory.money
-                end)
-                pcall(function()
-                    local held = player.holding_uid >= 0
-                        and get_entity(player.holding_uid) or nil
-                    if held ~= nil then
-                        if held.type.id ~= entry.hi then
-                            entry.hi = held.type.id
-                            entry.hm = 0
-                        end
-                    else
-                        entry.hi = 0
-                        entry.hm = 0
-                    end
-                end)
-                pcall(function()
-                    local mount = player.overlay
-                    if mount ~= nil and (mount.type.search_flags & MASK.MOUNT) ~= 0 then
-                        if mount.type.id ~= entry.mt then
-                            entry.mt = mount.type.id
-                            entry.mm = 0
-                        end
-                    else
-                        entry.mt = 0
-                        entry.mm = 0
-                    end
-                end)
-                pcall(function()
-                    local ups = {}
-                    for _, powerupType in ipairs(player:get_powerups()) do
-                        ups[#ups + 1] = math.floor(powerupType)
-                    end
-                    for k = #ups + 1, 30 do
-                        ups[k] = 0
-                    end
-                    entry.up = ups
                 end)
             end
             snap.pl[tostring(coopIndex)] = entry
@@ -458,6 +666,7 @@ local function applyStateSync()
     pcall(function()
         if meta.lc ~= nil then state.level_count = math.floor(meta.lc) end
         if meta.tt ~= nil then state.time_total = math.floor(meta.tt) end
+        if meta.tl ~= nil then state.time_last_level = math.floor(meta.tl) end
         if meta.sa ~= nil then state.shoppie_aggro = math.floor(meta.sa) end
         if meta.sn ~= nil then state.shoppie_aggro_next = math.floor(meta.sn) end
         if meta.ma ~= nil then state.merchant_aggro = math.floor(meta.ma) end
@@ -468,6 +677,7 @@ local function applyStateSync()
         -- (bit 1) — it would trigger a run reset on the next level load.
         if meta.qf ~= nil then state.quest_flags = math.floor(meta.qf) & ~QUEST_RESET end
         if meta.pf ~= nil then state.presence_flags = math.floor(meta.pf) end
+        if meta.sh ~= nil then state.money_shop_total = math.floor(meta.sh) end
     end)
     for coopIndex = 1, 4 do
         local entry = (pendingStateSync.pl or {})[tostring(coopIndex)]
@@ -486,10 +696,13 @@ local function applyStateSync()
                 if entry.bo ~= nil then inv.bombs = math.floor(entry.bo) end
                 if entry.ro ~= nil then inv.ropes = math.floor(entry.ro) end
                 if entry.mo ~= nil then inv.money = math.floor(entry.mo) end
+                if entry.ct ~= nil then inv.collected_money_total = math.floor(entry.ct) end
                 if entry.po ~= nil then inv.poison_tick_timer = math.floor(entry.po) end
                 if entry.td ~= nil then inv.time_of_death = math.floor(entry.td) end
                 if entry.cu ~= nil then inv.cursed = entry.cu == 1 end
-                if entry.eb ~= nil then inv.elixir_buff = math.floor(entry.eb) end
+                -- true or false. (Until dev129 it was read as a number: that failed, and with it
+                -- everything below, so nobody ever got the rest.)
+                if entry.eb ~= nil then inv.elixir_buff = entry.eb == true or entry.eb == 1 end
                 if entry.kb ~= nil then inv.kapala_blood_amount = math.floor(entry.kb) end
                 if entry.hi ~= nil then inv.held_item = math.floor(entry.hi) end
                 if entry.hm ~= nil then inv.held_item_metadata = math.floor(entry.hm) end
@@ -505,308 +718,6 @@ local function applyStateSync()
     end
 end
 
--- ------------------------------------------------------------------ pet style
--- The level's PET (dog / cat / hamster) is spawned from `GAME_SETTING.PET_STYLE`,
--- a PER-MACHINE game setting — there is exactly ONE pet entity per floor, so two
--- players with different preferences generate different worlds from the same seed.
--- A real capture had floors 1-1 and 1-2 identical EXCEPT the host holding a
--- MONS_PET_DOG where the peer held a MONS_PET_HAMSTER; the pets then behave
--- differently (different AI and physics), which cascaded into a wholly different
--- 1-3 and a position desync. Fix: everyone adopts the ROOM HOST's pet style for
--- the duration of a networked run. `set_setting` is documented as TEMPORARY and
--- NOT saved, so a player's real preference is never rewritten (and the options
--- menu that could reset it is already blocked mid-run by suppressMenuScreens).
--- Everything below lives on ONE table: eventSync's main chunk sits a couple of
--- locals under Lua's limit of 200, and these used to be four of them.
-local pet = {
-    BROADCAST_MS = 2000,
-    broadcastMs = 0,
-    mine = nil, -- our own real setting, captured once
-    host = nil, -- the room host's value, once known -- kept for as long as we stay
-                -- in the room it came from (see module.restorePetStyle)
-    room = nil, -- ...and that room
-}
-
-local function petStyleSetting()
-    local v = nil
-    pcall(function() v = get_setting(GAME_SETTING.PET_STYLE) end)
-    return v
-end
-
---- Put our own preference back and forget the host's: we are out of its room.
-local function forgetPetStyle()
-    if pet.host == nil then
-        return
-    end
-    pet.host = nil
-    pet.room = nil
-    if pet.mine ~= nil then
-        pcall(function() set_setting(GAME_SETTING.PET_STYLE, pet.mine) end)
-    end
-end
-
---- Host: publish our pet style on a slow cadence. Runs in the LOBBY too, so peers
---- already hold the value well before the first floor is generated (a run can only
---- start from the lobby), which is what keeps floor 1-1 in sync.
-local function pollPetStyle()
-    if not Network.isActive() then
-        -- out of the room, by whichever way we left it: our own pet again
-        forgetPetStyle()
-        return
-    end
-    if pet.mine == nil then
-        pet.mine = petStyleSetting()
-    end
-    if not Network.isHost() then
-        return
-    end
-    local now = get_ms()
-    if now - pet.broadcastMs < pet.BROADCAST_MS then
-        return
-    end
-    pet.broadcastMs = now
-    local v = petStyleSetting()
-    if v ~= nil then
-        Network.sendEvent("petstyle", { p = math.floor(v) })
-    end
-end
-
---- The slot whose pet style everyone adopts. `Network.hostSlot()` is the RUN host,
---- but it reads `runHostSlot`, which is only set once a run starts — in the LOBBY
---- it is 0, so a lobby broadcast used to be rejected and the value only landed
---- after floor 1-1 had already generated with the wrong pet. Fall back to the
---- lobby's host (the first lobby entry, the same one Network.isHost() compares
---- against) so the pet is agreed BEFORE the first floor is built.
---- @return integer
-local function petHostSlot()
-    local s = Network.hostSlot()
-    if s ~= nil and s > 0 then
-        return s
-    end
-    local lobby = Network.lobbyPlayers
-    if lobby ~= nil and lobby[1] ~= nil and lobby[1].slot ~= nil then
-        return math.floor(lobby[1].slot)
-    end
-    return 1
-end
-
---- @param payload { p: integer }
---- @param originSlot integer
-local function onPetStyle(payload, originSlot)
-    if originSlot ~= petHostSlot() or Network.isHost() then
-        return -- only the room host is authoritative; never apply our own echo
-    end
-    local v = math.floor(tonumber(payload.p) or -1)
-    if v < 0 then
-        return
-    end
-    if pet.mine == nil then
-        pet.mine = petStyleSetting()
-    end
-    pet.host = v
-    pet.room = Network.room
-    pcall(function() set_setting(GAME_SETTING.PET_STYLE, v) end)
-end
-
---- Re-assert the host's pet style (cheap; called at each floor's generation). The
---- setting is temporary, so anything that resets it — or a value that arrived after
---- we had already adopted one — can't leave us spawning the wrong pet.
-local function enforcePetStyle()
-    if pet.host == nil or Network.isHost() then
-        return
-    end
-    if pet.room ~= Network.room then
-        forgetPetStyle() -- another room's host: not ours to follow
-        return
-    end
-    if petStyleSetting() ~= pet.host then
-        pcall(function() set_setting(GAME_SETTING.PET_STYLE, pet.host) end)
-    end
-end
-
---- A run ended (clearRunState). Exposed on the module because clearRunState is
---- defined earlier in the file than this.
----
---- The host's value is NOT forgotten while we are still in its room. Until dev78 it
---- was, and the next run in the same room started without it: the host broadcasts
---- every two seconds, and a restart builds its first floor sooner than that. Room
---- VOYY's second 1-1 was generated a second after the first run ended -- the peer
---- spawned its own dog against the host's hamster, a FLOOR DESYNC on the very first
---- floor. Leaving the room still puts our own preference back (pollPetStyle).
-function module.restorePetStyle()
-    if pet.host == nil then
-        return
-    end
-    if not Network.isActive() or pet.room ~= Network.room then
-        forgetPetStyle()
-    end
-end
-
--- ------------------------------------------ save-derived generation state
---
--- Mods branch on the LOCAL player's save, and two players never have the same one.
--- The HD mod reads `savegame.shortcuts` thirteen times in lib/shortcut.lua and
--- `savegame.characters` seven times in lib/unlocks.lua, both while a floor is being
--- built:
---
---   * `shortcuts` drives the MAMA TUNNEL encounter at a world transition (1 = met
---     Terra, 4 = Jungle, 7 = Ice Caves, 10 = Temple). One player gets the cutscene
---     and the other walks straight through, so the two machines are on different
---     screens holding different entities. That is the 1-4 -> 2-1 desync in the
---     capture: 34 lockstep stalls, a resync warp, and a position desync on the
---     floor after it.
---   * `characters` drives the per-floor CHARACTER UNLOCK, and that choice draws
---     from the level-generation PRNG -- so two players with different unlocks
---     consume a different number of draws and everything after lands elsewhere.
---
--- QUEST_FLAG.SEEDED used to neutralise all of this for free, because a seeded run
--- has neither a shortcut flow nor an unlock branch. It was removed by request in
--- 2.0.0-dev46 and the very next session desynced, so this replaces it with
--- something narrower that leaves shortcuts and progression working.
---
--- Same shape as the pet style above -- the room host publishes, everyone else
--- adopts -- with one critical difference. `set_setting` is documented as temporary
--- and never persists. `savegame` is EXACTLY what the game serialises into
--- savegame.sav, so an override left standing is one the game can write to somebody
--- else's disk.
---
--- It is therefore held only across a load, and released the moment the screen
--- settles. That is the same technique the HD mod uses on this very field:
--- `prevent_shortcut_encounter` in lib/shortcut.lua sets `savegame.shortcuts`, then
--- puts the original back on the next ON.POST_UPDATE. No save can happen inside that
--- window, and if the process dies while the override is in force the file on disk
--- was never touched -- we only ever wrote memory.
-local SAVE_SYNC_FIELDS = { "shortcuts", "characters" }
-local SAVE_BROADCAST_MS = 2000
-local saveBroadcastMs = 0
-local saveSyncHost = nil   -- the host's values, once known
-local saveSyncOwn = nil    -- OUR values, parked here only while the override is up
-local saveSyncHeldMs = 0
-
---- @param name string
---- @return integer?
-local function readSaveField(name)
-    local v = nil
-    pcall(function() v = savegame[name] end)
-    if type(v) ~= "number" then
-        return nil
-    end
-    return math.floor(v)
-end
-
---- @param name string
---- @param value integer
-local function writeSaveField(name, value)
-    pcall(function() savegame[name] = value end)
-end
-
---- Host: publish on the same slow cadence as the pet style, and in the LOBBY too,
---- so every peer holds the values before floor 1-1 is ever built.
-local function pollSaveSync()
-    -- Release first, and unconditionally: this runs every frame, so an override
-    -- that outlived its load cannot survive here. `loading == FADE.NONE` means the
-    -- screen has settled -- every load-screen and generation callback has already
-    -- run, including the ON.POST_LOAD_SCREEN the HD mod reads `shortcuts` from.
-    if saveSyncOwn ~= nil then
-        local settled = false
-        pcall(function()
-            settled = get_local_state().loading == FADE.NONE
-        end)
-        -- ...and a watchdog, because "released when the screen settles" is only
-        -- true if the screen ever settles. Five seconds is far longer than any
-        -- generation and still far shorter than a player reaching a save point.
-        if settled or get_ms() - saveSyncHeldMs > 5000 then
-            module.releaseSaveSync()
-        end
-    end
-    if not Network.isActive() or not Network.isHost() then
-        return
-    end
-    local now = get_ms()
-    if now - saveBroadcastMs < SAVE_BROADCAST_MS then
-        return
-    end
-    saveBroadcastMs = now
-    local payload = {}
-    for _, name in ipairs(SAVE_SYNC_FIELDS) do
-        local v = readSaveField(name)
-        if v ~= nil then
-            payload[name] = v
-        end
-    end
-    if next(payload) ~= nil then
-        Network.sendEvent("savesync", payload)
-    end
-end
-
---- @param payload table
---- @param originSlot integer
-local function onSaveSync(payload, originSlot)
-    if originSlot ~= petHostSlot() or Network.isHost() then
-        return -- only the room host is authoritative; never apply our own echo
-    end
-    local values = nil
-    for _, name in ipairs(SAVE_SYNC_FIELDS) do
-        local v = math.floor(tonumber(payload[name]) or -1)
-        if v >= 0 then
-            values = values or {}
-            values[name] = v
-        end
-    end
-    saveSyncHost = values
-end
-
---- Put the host's values in place for the moment a mod reads them. ALWAYS paired
---- with a release -- see pollSaveSync, which runs every frame and owns that.
-local function holdSaveSync()
-    if saveSyncHost == nil or Network.isHost() or saveSyncOwn ~= nil then
-        return
-    end
-    -- Nothing to do while saveShare is borrowing: it holds the host's values
-    -- in `savegame` for the whole room rather than just across a load, and two
-    -- mechanisms taking turns to own one field is how they end up fighting.
-    if SaveShare ~= nil and SaveShare.borrowing ~= nil and SaveShare.borrowing() then
-        return
-    end
-    local own = {}
-    for name, hostValue in pairs(saveSyncHost) do
-        local mine = readSaveField(name)
-        if mine ~= nil and mine ~= hostValue then
-            own[name] = mine
-            writeSaveField(name, hostValue)
-        end
-    end
-    saveSyncOwn = own
-    saveSyncHeldMs = get_ms()
-end
-
---- Our own values back, immediately. Exposed on the module because clearRunState is
---- defined earlier in this file, and because leaving this to one call site would be
---- exactly the mistake that writes the host's progress into a peer's save.
----
---- Anything a mod changed WHILE the override was up is discarded with it. That is
---- the right way round: the held window is a load, and a donation to Mama Tunnel
---- happens on the settled transition screen afterwards, by which point the player's
---- own value is back and the progress they earn is genuinely theirs.
-function module.releaseSaveSync()
-    if saveSyncOwn == nil then
-        return
-    end
-    for name, mine in pairs(saveSyncOwn) do
-        writeSaveField(name, mine)
-    end
-    saveSyncOwn = nil
-end
-
---- Drop the host's values entirely. Separate from releaseSaveSync because the two
---- answer different questions: release is "give this player their own values back
---- NOW", forget is "there is no host any more, so there is nothing to hold". A run
---- ending is both. Declared on the module for the same reason releaseSaveSync is --
---- clearRunState is defined above it.
-function module.forgetSaveSync()
-    saveSyncHost = nil
-end
-
 --- Keep `player_inventory[].time_of_death` consistent with `.health`.
 ---
 --- The engine picks WHO comes out of a co-op revival coffin from
@@ -814,7 +725,7 @@ end
 --- determinate who should be first to re-spawn from coffin"), NOT from health alone
 --- — reviving needs health > 0 AND time_of_death == 0 (see the spawn_player docs).
 --- Three places here force a slot back to ALIVE by writing `.health` directly:
---- applyStateSync (host snapshot), the fresh-run kit reset and joinInit. None of
+--- applyStateSync (host snapshot), the fresh-run kit reset and Joins.letIn. None of
 --- them cleared time_of_death, so an ALIVE slot stayed a coffin candidate: the next
 --- coffin — spawned legitimately for a genuinely dead teammate — got filled with
 --- THAT slot's character, and spawn_player on an already-occupied slot "will spawn
@@ -911,6 +822,7 @@ local function syncFloorMoney()
         return
     end
     local coopSlots = Network.coopSlots or {}
+    trackedMoney = {} -- of the floor before. Whoever is dead by now would have it twice (dev129)
     moneyBaseline = {}
     moneyBaselineSeq = InputSync.position() -- this floor's lockstep sequence
     local money = {}
@@ -925,7 +837,9 @@ local function syncFloorMoney()
             end
         end
     end
-    if any and Network.isWorldHost() then
+    -- (where the relay counts everybody's gold, what most of the games have decides: refv)
+    local counted = Network.serverGold and InputSync.judgeSlot ~= nil and InputSync.judgeSlot() == 0
+    if any and Network.isWorldHost() and not counted then
         Network.sendEvent("money", { s = moneyBaselineSeq, m = money })
     end
 end
@@ -1060,6 +974,68 @@ local LAYER_COOLDOWN_FRAMES = 30
 -- How long a booked travel may wait for a transient fade before we give up on it.
 -- Simulated frames, so every machine expires a booking on the same frame.
 local LAYER_TRAVEL_STALE_FRAMES = 120
+
+--- What a rollback (src/rollback.lua) keeps of this module and puts back at a load:
+--- the layer doors' frame-to-frame state, which the gated input filter books and
+--- pollLayerTravel carries out a frame later. Everything else here is kept per floor,
+--- or read afresh from the engine every frame.
+--- @return table
+function module.rollbackState()
+    local held, pending, cool = {}, {}, {}
+    for k, v in pairs(doorHeldLast) do
+        held[k] = v
+    end
+    for uid, t in pairs(pendingLayerTravel) do
+        local copy = {}
+        for k, v in pairs(t) do
+            copy[k] = v
+        end
+        pending[uid] = copy
+    end
+    for uid, v in pairs(layerCooldown) do
+        cool[uid] = v
+    end
+    -- ...and what of this module is declared further down (module.lateRollbackState)
+    local late = module.lateRollbackState ~= nil and module.lateRollbackState() or nil
+    return { held = held, pending = pending, cool = cool, late = late }
+end
+
+--- @param s table
+function module.setRollbackState(s)
+    -- first, and whatever came back: a load has taken away any engine object made since
+    -- the checkpoint, and our references to them go now (module.setLateRollbackState)
+    if module.setLateRollbackState ~= nil then
+        module.setLateRollbackState(type(s) == "table" and s.late or nil)
+    end
+    if type(s) ~= "table" then
+        return
+    end
+    doorHeldLast, pendingLayerTravel, layerCooldown = {}, {}, {}
+    for k, v in pairs(s.held or {}) do
+        doorHeldLast[k] = v
+    end
+    for uid, t in pairs(s.pending or {}) do
+        local copy = {}
+        for k, v in pairs(t) do
+            copy[k] = v
+        end
+        pendingLayerTravel[uid] = copy
+    end
+    for uid, v in pairs(s.cool or {}) do
+        layerCooldown[uid] = v
+    end
+end
+
+--- A layer travel booked and not yet made is a frame not to keep as a checkpoint: it
+--- is carried out from GAMEFRAME, and whether a replay's update_state() runs GAMEFRAME
+--- is one of the things the rollback self-test measures.
+--- @return string?
+function module.rollbackVeto()
+    if next(pendingLayerTravel) ~= nil then
+        return "a layer travel is booked"
+    end
+    return nil
+end
 -- OFF-SWITCH for our in-level layer-door travel, by file (the console can't reach
 -- our VM). Drop `mo_nolayerdoors.on` in the pack folder to make in-level layer
 -- doors INERT — no set_layer, so co-op players can never be SPLIT across the two
@@ -1706,6 +1682,39 @@ local function pollSweepParked()
     end
 end
 
+--- What a rollback (src/rollback.lua) keeps of the state declared down here, and puts
+--- back at a load (module.rollbackState, above, calls these):
+---   * the sweep: the frame it last ran on, and since when each parked entity has been
+---     out there. A replay crossing a sweep frame skipped it (`now == lastSweptFrame`)
+---     and kept what the first play destroyed -- a world the other machines no longer
+---     have. The solo self-test could not see it: the sweep runs only in a room's run;
+---   * the back-layer lights are engine objects owned by the level, and a load puts the
+---     level back to before any made since. They are dropped, never touched again, and
+---     made afresh by pollBackLayerLights: refreshing one the load took away writes into
+---     memory that is no longer a light.
+--- @return table
+function module.lateRollbackState()
+    local since = {}
+    for uid, t in pairs(parkedSince) do
+        since[uid] = t
+    end
+    return { last = lastSweptFrame, since = since, total = sweptTotal }
+end
+
+--- @param s table?
+function module.setLateRollbackState(s)
+    playerLights = {}
+    if type(s) ~= "table" then
+        return
+    end
+    lastSweptFrame = math.tointeger(s.last) or -1
+    parkedSince = {}
+    for uid, t in pairs(s.since or {}) do
+        parkedSince[uid] = t
+    end
+    sweptTotal = math.tointeger(s.total) or 0
+end
+
 --- The aura decays engine-side per RENDERED frame, but pollBackLayerLights
 --- only runs on simulated frames — during a lockstep stall the sim holds
 --- still while rendering continues, and the light would fade to black.
@@ -1925,46 +1934,109 @@ function module.layerFadeAlpha()
     return math.floor(LAYER_FADE_MAX_ALPHA * remaining / LAYER_FADE_MS)
 end
 
---- A player folded back into a run comes in with NO bombs and NO ropes, keeping
---- the health they left with.
----
---- Their spelunker is stood still rather than removed while they are away, so the
---- host's snapshot of it still holds the full kit they walked away with -- and
---- handing that straight back let a player bank consumables by leaving and
---- rejoining. Health is already right in the snapshot for the same reason: the
---- idle body keeps it.
----
---- Applied to the SNAPSHOT before it is written, so every machine performs the
---- identical edit to the identical payload. It cannot be decided locally: the
---- returning player's own machine cleared its departed-player state when its run
---- ended, so it does not know it was the one who left -- the server names them.
---- @param joinSlots integer[]? # network slots being folded in, from the server
-local function applyRejoinKit(joinSlots)
-    if type(joinSlots) ~= "table" or pendingStateSync == nil then
-        return
-    end
-    local byNetSlot = {}
-    for coopIndex, netSlot in pairs(Network.coopSlots or {}) do
-        byNetSlot[netSlot] = coopIndex
-    end
-    for _, netSlot in ipairs(joinSlots) do
-        local coopIndex = byNetSlot[math.floor(tonumber(netSlot) or 0)]
-        local entry = coopIndex ~= nil and (pendingStateSync.pl or {})[tostring(coopIndex)] or nil
-        if entry ~= nil then
-            entry.bo = 0
-            entry.ro = 0
-            if DesyncLog ~= nil then
-                DesyncLog.event("rejoin kit: slot %s (coop %d) folded in with hp=%s, 0 bombs, 0 ropes",
-                    tostring(netSlot), coopIndex, tostring(entry.hp))
-            end
-        end
-    end
-end
-
 -- -------------------------------------------------------------- run start
 
---- @param payload { seed: integer[], slots: table<string, string>, chars: table<string, integer>, delay: integer? }
+-- ------------------------------------- the server coming back into a run (dev125)
+--
+-- src/serverReturn.lua has the whole of it. These are its ways to what this file keeps.
+
+--- The floor of the run in progress that this load goes to, or nil: not one, or the run's
+--- first, or one that a restart is about to replace.
+--- @return { ord: integer, seed: integer[]? }?
+function module.underWay()
+    if not runActive or not Network.isInRun() or levelOrdinal < 1 or pendingRunSeed ~= nil
+        or get_ms() < awaitingRestartUntil or get_local_state().screen_next ~= SCREEN.LEVEL then
+        return nil
+    end
+    local at = floorSeedForOrd
+    return { ord = levelOrdinal, seed = at ~= nil and at.ord == levelOrdinal and at.seed or nil }
+end
+
+--- How many floors of this run have begun.
+--- @return integer
+function module.floorNumber()
+    return levelOrdinal
+end
+
+--- What a run start does not do for a floor in the middle of a run (onRunStart has done the
+--- rest): count and seed the floors as the players do, take up the screen count where their
+--- load leaves it, and have those who left be gone.
+--- @param back table # `simrun`
+function module.joinUnderWay(back)
+    pendingRunSeed = nil
+    levelOrdinal = back.ord
+    hostSeeds = { [back.ord] = { back.a, back.b } }
+    InputSync.rebase(back.s - 1, math.tointeger(tonumber(back.e)))
+    for _, left in ipairs(type(back.left) == "table" and back.left or {}) do
+        local slot = math.tointeger(tonumber(left.slot))
+        if slot ~= nil and InputSync.inRoster(slot) then
+            InputSync.markGone(slot, left.last)
+        end
+    end
+    InputSync.setDropped(back.dk)
+    toast("Coming into the run in progress...")
+    moWarp(back.w, back.l, back.t, nil, type(back.st) == "table" and back.st.clk or nil)
+end
+
+--- A new run, for everybody in the room; or one that is under way, for who comes into it.
+--- @param payload { seed: integer[], slots: table<string, string>, chars: table<string, integer>, delay: integer?, back: table? }
 local function onRunStart(payload)
+    -- `back`: this game comes into a run that it is out of (module.takeRun)
+    local back = payload.back
+    if SaveShare ~= nil then
+        -- first of all, and whether we are in it or not: the others may be on another progress from here on. (It asks Joins which
+        -- try this is.)
+        SafeCall("saveShare:beforeRun", SaveShare.beforeRun, back ~= nil, math.tointeger(tonumber(payload.epoch)), payload.word,
+            payload.slots, payload.start)
+    end
+    -- a simulation server takes a new run only from the screen the players start it from
+    if Network.isServer() and back == nil and module.serverSitsOut(payload) then
+        return
+    end
+    -- A run we are not in: it began while we were on our way to the camp, or our line was gone. Until dev130 this
+    -- game went off into it all the same, with a party that did not have us in it.
+    if not Network.isServer() and type(payload.slots) == "table"
+        and payload.slots[tostring(Network.slot)] == nil then
+        Network.roomStarted, Network.otherRun, module.withoutUsMs = true, payload.epoch, nil
+        restartNonce, awaitingRestartUntil, lobbyRestartAttempts, startRequested = nil, 0, 0, false -- (what we asked for has its answer)
+        if DesyncLog ~= nil then
+            pcall(DesyncLog.earlyEvent, "run_start without us (slot %s): waiting in the camp", tostring(Network.slot))
+        end
+        if Network.isInRun() then
+            module.outOfRun("a run has begun without us", true) -- (the one that we are in is over by that)
+        elseif Joins ~= nil then
+            Joins.reset() -- (and so is the one that we were on our way into)
+        end
+        return
+    end
+    Network.otherRun, Network.backFromRun = nil, nil
+    module.simRun = { out = false }
+    Network.ending = nil -- the run before this one: nobody asks how it went on any more
+    if Joins ~= nil then
+        Joins.reset()
+    end
+    startRequested = false
+    module.runToken = module.runTokenOf(payload.seed)
+    Network.inputEpoch = payload.epoch -- new even when the adventure seed repeats
+    Network.serverFloors = payload.floorv == 1 and payload.epoch ~= nil
+    Network.serverGear = Network.serverFloors and payload.gearv == 1
+    Network.serverSupplies = payload.supplyv == 1 and payload.epoch ~= nil
+    Network.serverHealth = Network.serverSupplies and payload.healthv == 1
+    Network.serverGold = payload.goldv == 1 and payload.epoch ~= nil
+    Network.sharedDice = payload.dicev == 1 and payload.epoch ~= nil
+    Network.serverTakes = payload.takev == 1 and payload.epoch ~= nil
+    Network.serverWorld = payload.worldv == 1 and payload.epoch ~= nil
+    Network.lateInputs = payload.coverv == 1 and payload.epoch ~= nil
+    Network.joins = payload.joinv == 1 and payload.epoch ~= nil -- at a door (src/joins.lua)
+    -- The relay compares the games of this run (server/referee.py). From 2 on they go by what it
+    -- makes of them wherever no simulation server's game is the world host (InputSync.judgeSlot).
+    Network.refLevel = payload.epoch ~= nil and math.tointeger(tonumber(payload.refv)) or 0
+    Network.refereed = Network.refLevel >= 1
+    module.warpFrom = nil
+    if module.resetTransition ~= nil then
+        module.resetTransition()
+    end
+    module.doorSeedOrdinal = nil
     Network.playerNames = payload.slots or {}
     local hostSlot = nil
     for slotStr in pairs(Network.playerNames) do
@@ -1973,19 +2045,20 @@ local function onRunStart(payload)
             hostSlot = slot
         end
     end
-    Network.runHostSlot = hostSlot or 1
+    -- The relay names the run's world host: the simulation server's game, which has no
+    -- spelunker and is not in the roster, or the room's host. Absent (an older relay)
+    -- means the lowest slot, as it always did.
+    Network.runHostSlot = math.tointeger(tonumber(payload.host)) or hostSlot or 1
     Network.phase = Network.PHASE.INGAME
     Network.roomStarted = true
+    if House ~= nil then
+        House.over() -- (a run may follow another without an end)
+        House.take(payload.house)
+    end
     runActive = true
     lobbyRestartAttempts = 0 -- a run started: the bounded retries above are spent
     levelOrdinal = 0
     hostSeeds = {}
-    -- clear any stale mid-run-join state from the previous run: a run_start
-    -- (restart included) is a clean slate. The join branch below re-arms joinInit
-    -- when THIS run_start is itself a join. Without this a leftover joinPending
-    -- fired a spurious join warp at the first transition after a restart.
-    joinPending = false
-    joinInit = false
     currentFloorSeed = nil
     currentFloor = nil
     nextFloorSeed = nil
@@ -2014,122 +2087,103 @@ local function onRunStart(payload)
     -- suppressing the unlock coffin is what we want anyway.
     coffinHook = nil
     pendingRunSeed = payload.seed
+    module.startedAt = payload.start -- for applyFreshRunReset, see startAt below
     rosterChars = payload.chars or {}
-    module.pendingRunState = nil
-    module.foldTail = nil
-    module.foldWait = nil
-    module.foldSendTail = false
-    module.joinWaiting = {}
-    if type(payload.floor) ~= "table" then
-        -- a fresh run: no fold-in of the last one is on probation or held against
-        -- anyone any more
-        module.foldIn = nil
-        module.foldFailed = {}
-    end
     set_adventure_seed(payload.seed[1], payload.seed[2])
 
-    InputSync.beginSession(Network.playerNames, payload.delay)
+    InputSync.beginSession(Network.playerNames, payload.delay, payload.order)
     module.enforceRoster()
-    -- A MID-RUN JOIN carries the party's current floor: resync everyone THERE
-    -- (host seed) with the roster grown to the readied late-joiner, keeping
-    -- progress instead of resetting to 1-1. levelOrdinal is the floor's (not 0),
-    -- so the wipe-restart kit reset is skipped and the party's inventory carries;
-    -- joinInit gives the newly-added spelunker a living body next generation.
-    if type(payload.floor) == "table" then
-        joinPending = false
-        joinInit = true
-        levelOrdinal = math.floor(tonumber(payload.ord) or 0)
-        -- the host's snapshot rides along so this floor generates identically
-        -- (level_count etc.) — without it the joiner would use level_count 0
-        pendingStateSync = type(payload.st) == "table" and payload.st or nil
-            applyRejoinKit(payload.join)
-        -- ...and when a hosted mod's run is coming with it (`cap`: the machine that
-        -- sends it, from its own load of this floor -- see "bringing a player back"),
-        -- the returning player waits in the camp for it instead of warping now, and
-        -- this floor and the next are their probation (module.foldVerdict)
-        module.foldIn = nil
-        local cap = pendingStateSync ~= nil and math.tointeger(tonumber(pendingStateSync.cap)) or nil
-        local warpNow = true
-        if cap ~= nil then
-            local slots, coming = {}, false
-            for _, slot in ipairs(type(payload.join) == "table" and payload.join or {}) do
-                local s = math.floor(tonumber(slot) or -1)
-                slots[#slots + 1] = s
-                coming = coming or s == Network.slot
-            end
-            module.foldIn = { slots = slots, ord = levelOrdinal, decided = false, cap = cap }
-            if Network.slot == cap then
-                module.foldSendTail = true
-            elseif coming then
-                module.foldWait = { floor = payload.floor, untilMs = get_ms() + module.FOLD_WAIT_MS }
-                warpNow = false
-            end
-        end
-        if warpNow then
-            toast("A player is joining — resyncing this floor!")
-            moWarp(math.floor(tonumber(payload.floor.w) or 1),
-                math.floor(tonumber(payload.floor.l) or 1),
-                math.floor(tonumber(payload.floor.t) or THEME.DWELLING))
-        else
-            toast("Bringing you back into the run...")
+    if back ~= nil then
+        module.joinUnderWay(back)
+        return
+    end
+    -- GUARANTEED fresh-run reset. The load callbacks it normally runs from
+    -- (PRE_LOAD_SCREEN / PRE_LEVEL_GENERATION) DO NOT FIRE on many restarts —
+    -- a capture showed the reset running on only ONE of six runs. When it is
+    -- skipped, level_count/time_total keep the DEAD run's values and, crucially,
+    -- differ between machines (10757 vs 10763). The determinism shim seeds
+    -- math.random per simulated frame from time_total, so unequal clocks give
+    -- 2.5's generator a different random stream on each machine -> the SAME
+    -- adventure seed builds DIFFERENT worlds (observed: identical seed + floor
+    -- id, divergent gen[post] prng and a wholly different 1-1). Doing it here,
+    -- on the ordered run_start event, is the one point guaranteed to run on
+    -- every restart. Idempotent and gated to levelOrdinal == 0, so the later
+    -- call sites remain harmless. Whoever comes into a running run never gets
+    -- here (joinUnderWay above).
+    applyFreshRunReset()
+    if payload.simout == true and not Network.isServer() then
+        -- not an error: the run is the players' in plain lockstep, as it always
+        -- was without a server, and the server is back for a run from the camp
+        toast(payload.simback == true
+            and "Here we go — the server isn't here yet and comes in at a later floor"
+            or "Here we go — the server sits this run out and joins the next one from the camp")
+        if DesyncLog ~= nil then
+            DesyncLog.event("run_start: the simulation server sits this run out (it was not on"
+                .. " the screen the run started from: %s)", tostring(payload.from))
         end
     else
-        -- GUARANTEED fresh-run reset. The load callbacks it normally runs from
-        -- (PRE_LOAD_SCREEN / PRE_LEVEL_GENERATION) DO NOT FIRE on many restarts —
-        -- a capture showed the reset running on only ONE of six runs. When it is
-        -- skipped, level_count/time_total keep the DEAD run's values and, crucially,
-        -- differ between machines (10757 vs 10763). The determinism shim seeds
-        -- math.random per simulated frame from time_total, so unequal clocks give
-        -- 2.5's generator a different random stream on each machine -> the SAME
-        -- adventure seed builds DIFFERENT worlds (observed: identical seed + floor
-        -- id, divergent gen[post] prng and a wholly different 1-1). Doing it here,
-        -- on the ordered run_start event, is the one point guaranteed to run on
-        -- every restart. Idempotent and gated to levelOrdinal == 0, so the later
-        -- call sites remain harmless; JOINs never reach this branch and keep their
-        -- host-synced progress.
-        applyFreshRunReset()
         toast("Here we go — good luck!")
-        -- a camp SHORTCUT start rides along on run_start, so every machine warps
-        -- to the same world; absent (or the main exit) means the usual 1-1
-        local startAt = payload.start
-        -- An OUT-OF-DATE SERVER is the one thing that can silently undo all of the
-        -- below, and it looks exactly like the bug it used to cause. Servers before
-        -- 1.0.11 discarded a door whose target is 1-1 as "the main exit", which is
-        -- precisely hdmod's tutorial door -- so `start` came back absent, the
-        -- adapters were handed nil and correctly did nothing, and the tutorial door
-        -- built an ordinary run. Say so rather than letting it read as "the fix
-        -- doesn't work". NOT worked around by substituting our own door: only the
-        -- machine that pressed it knows it, so the peers would build a different
-        -- world and the whole party would desync. A wrong-but-identical run beats a
-        -- right-for-one-player one.
-        if startAt == nil and type(myReadyDest) == "table" and myReadyDest[1] ~= nil then
-            toast("This server is out of date — the camp door you started at was ignored")
-            if DesyncLog ~= nil then
-                pcall(DesyncLog.earlyEvent,
-                    "start door: we readied at %d-%d but run_start carried none —"
-                    .. " server %s is older than 1.0.11 and drops 1-1 doors",
-                    math.floor(myReadyDest[1]), math.floor(myReadyDest[2] or 1),
-                    Network.serverDescribe ~= nil and Network.serverDescribe() or "?")
-            end
-        end
-        -- ...and tell the hosted mods WHICH door that was, before anything
-        -- generates. Online the door is inert, so a mod that keys behaviour off a
-        -- player physically entering it never finds out on its own: hdmod's tutorial
-        -- door is a plain 1-1 destination and produced an ordinary run instead of
-        -- the tutorial. Every machine does this for itself, so the world still
-        -- generates identically. See ModHost.runStartedFromDoor.
-        if ModHost ~= nil and ModHost.runStartedFromDoor ~= nil then
-            SafeCall("eventSync:runStartedFromDoor", ModHost.runStartedFromDoor,
-                type(startAt) == "table" and startAt or nil)
-        end
-        if type(startAt) == "table" and startAt[1] ~= nil then
-            moWarp(math.floor(tonumber(startAt[1]) or 1),
-                math.floor(tonumber(startAt[2]) or 1),
-                math.floor(tonumber(startAt[3]) or THEME.DWELLING))
-        else
-            moWarp(1, 1, THEME.DWELLING)
-        end
     end
+    -- a camp SHORTCUT start rides along on run_start, so every machine warps
+    -- to the same world; absent (or the main exit) means the usual 1-1
+    local startAt = payload.start
+    -- Whoever was ready at another door than the one that this run begins at: the
+    -- others restarted theirs, and that one begins at 1-1. NOT worked around by
+    -- substituting our own door: only this machine knows it, so the peers would
+    -- build a different world. (Until dev133 they read here that the server was
+    -- out of date. A relay before 1.0.11 did drop a door whose target is 1-1,
+    -- which is hdmod's tutorial door. None of them is taken any more: Network.OLDEST_RELAY.)
+    if startAt == nil and type(myReadyDest) == "table" and myReadyDest[1] ~= nil and DesyncLog ~= nil then
+        pcall(DesyncLog.earlyEvent, "start door: we were ready at %d-%d, and this run begins at 1-1",
+            math.floor(myReadyDest[1]), math.floor(myReadyDest[2] or 1))
+    end
+    -- ...and tell the hosted mods WHICH door that was, before anything
+    -- generates. Online the door is inert, so a mod that keys behaviour off a
+    -- player physically entering it never finds out on its own: hdmod's tutorial
+    -- door is a plain 1-1 destination and produced an ordinary run instead of
+    -- the tutorial. Every machine does this for itself, so the world still
+    -- generates identically. See ModHost.runStartedFromDoor.
+    if ModHost ~= nil and ModHost.runStartedFromDoor ~= nil then
+        if SaveShare ~= nil then
+            -- (they go by the game's save as it is in the level. On the death screen it is this player's own)
+            SafeCall("saveShare:tend", SaveShare.tend, true, SCREEN.LEVEL)
+        end
+        SafeCall("eventSync:runStartedFromDoor", ModHost.runStartedFromDoor,
+            type(startAt) == "table" and startAt or nil)
+    end
+    if type(startAt) == "table" and startAt[1] ~= nil then
+        moWarp(math.floor(tonumber(startAt[1]) or 1),
+            math.floor(tonumber(startAt[2]) or 1),
+            math.floor(tonumber(startAt[3]) or THEME.DWELLING), payload.from == "camp" and "camp" or "again", payload.clk)
+    else
+        moWarp(1, 1, THEME.DWELLING, payload.from == "camp" and "camp" or "again", payload.clk)
+    end
+end
+
+--- The run a simulation server comes back into: its run_start, as if it were now.
+--- @param back table # `simrun`, with the run_start as `run`
+function module.takeRun(back)
+    local payload = {}
+    for k, v in pairs(back.run) do
+        payload[k] = v
+    end
+    payload.back = back
+    payload.house = back.house -- what the run began with may not count any more
+    onRunStart(payload)
+end
+
+--- The relay made the simulation server the world host again (`sim_in`): here it is told.
+--- @param host integer? # a player's game: the slot
+function module.serverIsBack(host)
+    if Network.isServer() then
+        module.simRun = { out = false, back = true }
+        Network.runHostSlot = Network.slot
+        toast("Back in the run as its host")
+    else
+        Network.runHostSlot = host or Network.runHostSlot
+        toast("The server is back in this run")
+    end
+    InputSync.serverBack()
 end
 
 --- Apply the agreed roster: player count, active slots and the characters
@@ -2161,6 +2215,33 @@ function module.enforceRoster()
     end
 end
 
+--- Somebody comes into the run at a door (Joins.letIn): what this file keeps of its players.
+--- @param slot integer
+--- @param coopIndex integer
+--- @param name any
+--- @param char any # ENT_TYPE
+function module.addPlayer(slot, coopIndex, name, char)
+    Network.playerNames[tostring(slot)] = tostring(name)
+    rosterChars = rosterChars or {}
+    rosterChars[tostring(slot)] = math.tointeger(tonumber(char))
+end
+
+--- This game could not come into the run it was let into (Joins.poll): back to the camp, and ready
+--- for the next door at once, without going through one in a public room.
+--- @param reason string
+--- @param was boolean # had it begun here?
+function module.outOfRun(reason, was)
+    if was then
+        clearRunState(reason)
+        InputSync.endSession()
+        Network.phase = Network.PHASE.LOBBY
+        Network.playerNames = {}
+        moWarp(1, 1, THEME.BASE_CAMP)
+    end
+    sentReady = false
+    Network.backFromRun = true
+end
+
 --- Force the adventure seed for the level about to generate. Until the run's
 --- (or a resync warp's) first level engages, that's the exact agreed seed
 --- (`pendingRunSeed`); after that, non-host clients rebase onto the world
@@ -2182,11 +2263,14 @@ end
 --- time, the peer used its own, and every floor matched. Now a seed is only SET when
 --- ours is out of step with the host's, and before the load as the value the engine's
 --- step takes to it.
+---
+--- Whoever comes into a run (src/joins.lua) can be its world host before their own game has
+--- loaded the floor they come in on. That one is the floor of the host before (dev131).
 --- @param beforeLoad boolean? # PRE_LOAD_SCREEN: the engine has not stepped yet
 local function enforceLevelSeed(beforeLoad)
     if pendingRunSeed ~= nil then
         set_adventure_seed(pendingRunSeed[1], pendingRunSeed[2])
-    elseif not Network.isWorldHost() then
+    elseif not Network.isWorldHost() or (Joins ~= nil and Joins.arrives(InputSync.position() + 1)) then
         local seed = hostSeeds[levelOrdinal]
         if seed ~= nil then
             local first, second = seed[1], seed[2]
@@ -2211,19 +2295,9 @@ local function enforceLevelSeed(beforeLoad)
                     string.format("%08X-%08X", first & 0xFFFFFFFF, target & 0xFFFFFFFF),
                     string.format("%08X-%08X", first & 0xFFFFFFFF, second & 0xFFFFFFFF))
             end
-        elseif DesyncLog ~= nil then
-            -- The host's authoritative seed for this floor has NOT arrived yet, so
-            -- we are about to generate it from our own (un-rebased) seed — a
-            -- guaranteed world divergence. This is the fingerprint of a stalled
-            -- reliable channel (see the checksum note in inputSync). We can't
-            -- pause a load in flight, so the floor digest check will catch the
-            -- mismatch and drive a resync; this line makes the cause unambiguous
-            -- in a capture instead of looking like a random 2.5 non-determinism.
-            -- Not necessarily a problem any more: the host now publishes this
-            -- floor's seed at its own PRE_LEVEL_GENERATION, which can land after
-            -- we start loading. Both machines evolve the adventure seed
-            -- identically, so our own value is normally already correct — this is
-            -- informational, and only matters if the floor digest also differs.
+        elseif DesyncLog ~= nil and not (module and module.doorSeedOrdinal == levelOrdinal) then
+            -- A server door supplies the value BEFORE the engine takes its step.
+            -- Only a later levelseed can tell us the value AFTER it.
             DesyncLog.event("no host seed yet for ordinal %d -> using our own evolved seed", levelOrdinal)
         end
     end
@@ -2279,7 +2353,7 @@ local function publishLevelSeed(ord)
     publishedSeedOrd = ord
     -- the FULL evolved seed, not the 31-bit fingerprint the world check uses:
     -- it has to reproduce the host's world exactly when applied
-    Network.sendEvent("levelseed", { n = ord, a = seed[1], b = seed[2] })
+    Network.sendEvent("levelseed", { n = ord, a = seed[1], b = seed[2], r = module.runToken })
     if DesyncLog ~= nil then
         DesyncLog.event("levelseed ord=%d SENT", ord)
     end
@@ -2296,9 +2370,19 @@ function module.onGateEngaged(screenKind)
         return
     end
     if screenKind == SCREEN.LEVEL then
+        if Determinism ~= nil and Determinism.clockGoesOn ~= nil then
+            Determinism.clockGoesOn() -- (it does already, unless this load had no PRE_LEVEL_GENERATION)
+        end
+        if ModHost ~= nil and ModHost.timersGoBy ~= nil then
+            -- ...and what the hosted mods do every so many frames goes by that count. By the run's time only where each
+            -- game's count is its own: that begins at 0 with every run, so what takes longer than one would never come
+            SafeCall("modHost:timersGoBy", ModHost.timersGoBy, Determinism ~= nil and Determinism.clockOfTheRun ~= nil and Determinism.clockOfTheRun()
+                or get_local_state().time_total)
+        end
         pendingRunSeed = nil
         pendingStateSync = nil -- consumed by this level's player rebuild
-            levelOrdinal = levelOrdinal + 1
+        module.doorSeedOrdinal = nil
+        levelOrdinal = levelOrdinal + 1
         -- Deliberately does NOT publish a seed. At gate-engage the adventure seed
         -- is still the one that generated the floor just engaged, NOT the next
         -- floor's, so publishing here (as this used to) broadcast a stale value
@@ -2427,14 +2511,14 @@ function applyFreshRunReset()
             end)
         end
     end
-    -- Also reset ALL the run-progress state that DRIVES world generation and the
-    -- determinism shim's clock (get_frame/get_ms = level_count*BIG + time_level).
+    -- Also reset ALL the run-progress state that DRIVES world generation and what
+    -- the hosted mods' clock and dice go by (time_total, src/determinism.lua).
     -- An instant restart warps everyone to a fresh 1-1 via moWarp, but warp()
     -- does NOT reset these — it carries them forward. Two ways this desyncs a
-    -- restart that FOLLOWS a mid-run join:
-    --   * the continuous players carry their elevated level_count / aggro / kali,
-    --     so the shim clock's baseline drifts and gen-state differs;
-    --   * the just-rejoined player warps in from the CAMP with CAMP quest/presence
+    -- restart where somebody waits in the camp for it:
+    --   * the continuous players carry their elevated level_count / aggro / kali
+    --     and time, so the mods' dice and gen-state differ;
+    --   * the one from the camp warps in with CAMP quest/presence
     --     flags while everyone else carries the run's flags — a real per-machine
     --     mismatch. Level 1 still matched off the shared seed, but gen branches on
     --     these flags, forking PRNG consumption, so floor 2's generic enemies
@@ -2443,12 +2527,13 @@ function applyFreshRunReset()
     -- normal run start and only clears residue on a restart. quest_flags=0 also
     -- CLEARS the QUEST_RESET bit, which is safe (SETTING it triggers a reset; the
     -- restart-suppression logic has already cleared it by floor-1 generation).
-    -- Skipped for a JOIN (levelOrdinal is the join floor's ordinal, not 0), which
-    -- must KEEP the host-synced flags/level_count.
+    -- Skipped for one who comes into a run (levelOrdinal is that floor's, not 0),
+    -- whose flags and level_count are the run's.
     pcall(function()
         local st = get_local_state()
         st.level_count = 0
         st.time_total = 0
+        st.time_last_level = 0 -- one game may have loaded a floor more before it heard (dev125)
         st.shoppie_aggro = 0
         st.shoppie_aggro_next = 0
         st.merchant_aggro = 0
@@ -2458,6 +2543,12 @@ function applyFreshRunReset()
         st.money_shop_total = 0 -- shop-spend/idol-sale tally: also part of the HUD money total
         st.quest_flags = 0
         st.presence_flags = 0
+        -- The warp out of the camp sets where the run starts, one from a level leaves it. A game that
+        -- was on its way into the last run (Joins) had the floor that it was to come in on there.
+        local first = type(module.startedAt) == "table" and module.startedAt[1] ~= nil and module.startedAt or {}
+        st.world_start = math.floor(tonumber(first[1]) or 1)
+        st.level_start = math.floor(tonumber(first[2]) or 1)
+        st.theme_start = math.floor(tonumber(first[3]) or THEME.DWELLING)
     end)
 end
 -- ------------------------------------------- the run start, for the hosted mods
@@ -2543,16 +2634,40 @@ function module.installRunResetWindow()
     end
     module.ordered(ON.PRE_LOAD_SCREEN, "eventSync:hideRunReset", function()
         SafeCall("eventSync:hideRunReset", module.hideRunReset)
+        local own = module.ownWarp
+        if own ~= nil and own.loads ~= nil then
+            module.goTo(get_local_state(), own.loads) -- (as in afterTheMods: a mod can also say here where a load goes)
+            own.loads = nil
+        end
     end, true)
     module.ordered(ON.PRE_LEVEL_GENERATION, "eventSync:hideRunReset", function()
         SafeCall("eventSync:hideRunReset", module.hideRunReset)
     end, true)
-    -- the fold-in floor's load, after the hosted mods' own load callbacks: see
-    -- "bringing a player back"
-    module.ordered(ON.PRE_LOAD_SCREEN, "eventSync:foldTail", function()
-        SafeCall("eventSync:foldTail", module.onFoldTail)
-    end, true)
+    if ON.GUIFRAME ~= nil then -- (this event has no order of ours. What is registered last is called last)
+        set_callback(function()
+            SafeCall("eventSync:noteAfterTheMods", module.noteAfterTheMods)
+        end, ON.GUIFRAME)
+    end
     module.runResetWindow = true
+end
+
+--- The shared seed while a fresh run is loading. A mod may plan its run before the
+--- engine has replaced the previous screen's world, theme and random streams. Use
+--- the first value the relay sent, even during a second load before the gate engages.
+--- @return integer?
+function module.freshLoadSeed()
+    if runActive and pendingRunSeed ~= nil and levelOrdinal == 0 then
+        return math.tointeger(pendingRunSeed[1])
+    end
+    return nil
+end
+
+--- The seed of a floor that is loaded again (applyPendingWarp), as long as that load goes on. Each
+--- game is at another frame as it leaves for it, and one can be a screen behind. So what a mod
+--- rolls on the way goes by this and not by the run's time (src/determinism.lua).
+--- @return integer?
+function module.loadAgainSeed()
+    return pendingStateSync ~= nil and pendingRunSeed ~= nil and math.tointeger(pendingRunSeed[1]) or nil
 end
 
 --- Enforce the shared seed and roster BEFORE a level starts loading — by
@@ -2565,9 +2680,15 @@ local function onPreLoadScreen()
     -- ABOVE the screen_next check on purpose: a Mama Tunnel encounter is a
     -- SCREEN.TRANSITION, so everything below this line is skipped for exactly
     -- the screen whose contents depend on `savegame.shortcuts`.
-    holdSaveSync()
+    if House ~= nil then
+        House.hold(true)
+    end
     if get_local_state().screen_next ~= SCREEN.LEVEL then
         return
+    end
+    -- whoever comes in at this door is one of the party from here on (src/joins.lua)
+    if Joins ~= nil then
+        Joins.letIn()
     end
     -- BEFORE enforceRoster: the engine rebuilds the party from player_inventory
     -- during this load, so the previous run's health must already be gone or it
@@ -2579,28 +2700,17 @@ local function onPreLoadScreen()
     -- AFTER applyStateSync, so a stale time_of_death carried in the host's snapshot
     -- is normalized too (an alive slot must never be a coffin candidate)
     normalizeCoffinTargets()
-    -- a returning player's machine only: the hosted mods' run, from the world host's
-    -- own load of this floor (module.onFoldState). Here, at the head of the load's
-    -- ordered pass, before any of the mod's own load callbacks (this is a head: see
-    -- module.ordered); and again at its tail (module.onFoldTail)
-    if module.pendingRunState ~= nil then
-        local states = module.pendingRunState
-        module.pendingRunState = nil
-        module.applyHostedRunState(states)
-    end
 end
 
 local function onPreLevelGeneration()
     if not runActive or not Network.isInRun() then
         return
     end
-    -- BEFORE the level is built: the pet is spawned during generation, so the
-    -- host's pet style has to be in force by now or this floor spawns the wrong
-    -- one and the world differs (see the pet-style block above)
-    enforcePetStyle()
-    -- Same deadline, same reason: the HD mod picks its per-floor character
-    -- unlock during generation and reads `savegame.characters` to do it.
-    holdSaveSync()
+    -- BEFORE the level is built: the pet is spawned during generation, and a mod reads the
+    -- save there (src/house.lua).
+    if House ~= nil then
+        House.hold()
+    end
     if get_local_state().screen_next ~= SCREEN.LEVEL then
         return
     end
@@ -2627,57 +2737,6 @@ local function onPreLevelGeneration()
     -- and identical on every machine, so it cannot desync generation.
     if levelOrdinal == 0 and ModHost ~= nil and ModHost.reassertStartDoor ~= nil then
         SafeCall("eventSync:reassertStartDoor", ModHost.reassertStartDoor)
-    end
-    -- MID-RUN JOIN: give the just-added late-joiner a clean, IDENTICAL body on
-    -- every machine — alive but EMPTY-HANDED. Identify the joiner the same way
-    -- everywhere: the roster slot with NO entry in the host's snapshot (they
-    -- weren't in the run when it was captured). Do NOT gate on local health — the
-    -- joiner's OWN game has them alive from the camp while the host's slot is a
-    -- stale fresh spawn, so a health<=0 gate reset them on the host (4 bombs) but
-    -- not on the joiner (0 bombs), which desynced. One-shot on the join floor.
-    if joinInit then
-        joinInit = false
-        local sync = pendingStateSync
-        local hasSync = type(sync) == "table" and type(sync.pl) == "table"
-        local coopSlots = Network.coopSlots or {}
-        local ok, inv = pcall(function() return get_local_state().items.player_inventory end)
-        if ok and inv ~= nil then
-            for coopIndex = 1, 4 do
-                pcall(function()
-                    local pi = inv[coopIndex]
-                    if pi == nil then
-                        return
-                    end
-                    local isJoiner
-                    if hasSync then
-                        isJoiner = coopSlots[coopIndex] ~= nil
-                            and sync.pl[tostring(coopIndex)] == nil
-                    else
-                        isJoiner = (pi.health == nil or pi.health <= 0)
-                    end
-                    if isJoiner then
-                        pi.health = 4 -- alive, not a coffin
-                        pi.time_of_death = 0 -- ...nor a coffin's occupant
-                        pi.bombs = 0  -- a mid-run joiner arrives EMPTY-HANDED
-                        pi.ropes = 0
-                        pi.money = 0  -- and broke — otherwise a stale camp value
-                                      -- lingers (machine-dependent) and desyncs money
-                        pi.poison_tick_timer = -1
-                        pi.cursed = false
-                        pi.elixir_buff = false
-                        pi.kapala_blood_amount = 0
-                        pi.held_item = 0
-                        pi.held_item_metadata = 0
-                        pi.mount_type = 0
-                        pi.mount_metadata = 0
-                        pi.companion_count = 0
-                        for k = 1, 30 do
-                            pi.acquired_powerups[k] = 0
-                        end
-                    end
-                end)
-            end
-        end
     end
     enforceLevelSeed()
     applyStateSync()
@@ -2879,6 +2938,9 @@ local function onLevelSeed(payload, originSlot)
         or originSlot ~= Network.hostSlot() or Network.isWorldHost() then
         return
     end
+    if not module.sameRun(payload.r) then
+        return -- the last run's: its floors are not this run's floors
+    end
     local ord = math.floor(tonumber(payload.n) or -1)
     if ord >= 0 then
         hostSeeds[ord] = { math.floor(tonumber(payload.a) or 0),
@@ -2888,6 +2950,39 @@ end
 -- The UNRELIABLE world channel delivers the same seed too (see the rebroadcast
 -- below); inputSync's world-message dispatch routes a {k="seed"} datagram here.
 module.applyHostSeed = onLevelSeed
+
+--- A run's identity, the same on every machine: from the seed its run_start carries
+--- (a fresh random pair for a new run; who comes into one later gets the same).
+--- @param seed any
+--- @return integer?
+function module.runTokenOf(seed)
+    if type(seed) ~= "table" then
+        return nil
+    end
+    local a = math.tointeger(tonumber(seed[1]))
+    local b = math.tointeger(tonumber(seed[2]))
+    if a == nil or b == nil then
+        return nil
+    end
+    return (a ~ (b << 1)) & 0x7FFFFFFF
+end
+module.runToken = nil
+
+--- Is a floor seed with run token `r` one of this run's? A seed is stored against a
+--- floor's ordinal and used when this machine gets there, which can be long after it
+--- arrived. One that set out in the LAST run and arrived after this run's run_start
+--- -- the host's rebroadcast is every 300 ms, a simulation server can be a moment
+--- behind, and nothing orders the world channel against run_start -- sat waiting
+--- for this run's floor of the same number and rebuilt it from the old run's seed:
+--- another world. Unmarked (an older sender): taken, as before.
+--- @param r any
+--- @return boolean
+function module.sameRun(r)
+    if r == nil or module.runToken == nil then
+        return true
+    end
+    return math.tointeger(tonumber(r)) == module.runToken
+end
 
 -- The per-floor levelseed rides the reliable ordered event channel, and a single
 -- lost datagram there stalls that ENTIRE channel for one client until it is
@@ -2917,467 +3012,8 @@ local function pollRebroadcastSeed()
         n = floorSeedForOrd.ord,
         a = floorSeedForOrd.seed[1],
         b = floorSeedForOrd.seed[2],
+        r = module.runToken,
     })
-end
-
---- A late-joiner readied while we're mid-run — they'll be folded in at the next
---- floor. Flag it (every machine, ordered with the sim) so the world host asks
---- for the join warp at its next floor generation (see onPostLevelGeneration).
---- @param payload { slot: integer, name: string }
-local function onJoinPending(payload)
-    local name = tostring(type(payload) == "table" and payload.name or "A player")
-    if not runActive or not Network.isInRun() then
-        return -- the player coming back, in the camp: the run's world host decides
-    end
-    local slot = math.floor(tonumber(type(payload) == "table" and payload.slot or nil) or -1)
-    module.joinWaiting[slot] = name
-    local defer, why = module.deferMidRunJoin(slot)
-    if defer then
-        -- the world host says so, for everyone (module.onJoinDefer); the others
-        -- just do not count on the fold-in
-        if Network.isWorldHost() then
-            module.deferJoin(why)
-        end
-        return
-    end
-    joinPending = true
-    toast(string.format("%s is joining next floor...", name))
-end
-
--- ------------------------------------------------- bringing a player back
---
--- Folding a player back into a run under way (a mid-run join) rebuilds the party at
--- the next floor from the host's snapshot, and that snapshot is the ENGINE's state. A
--- hosted content mod keeps the run's history in its own memory, and a game that
--- rejoins mid-run has none of it: room QZUX's returning player built a different 1-4
--- from the same seed at once, and the run desynced six seconds later. dev85 made
--- them wait for the next run instead -- which is the one thing a rejoin mid-run is
--- for. dev86 brings them back again, when every hosted mod's adapter can hand its run
--- over (ModHost.captureRunState).
---
--- WHEN the run is taken matters as much as what is in it. The others load the floor
--- from the transition screen and the returning player from the camp, and a mod's load
--- callbacks read the screen they are leaving: 2.5 carries a ray gun's charge, a
--- ridden Qilin and its quest items across that way, and on one Ascent route it picks
--- the floor itself. So the world host that folds them in takes the run at the END of
--- its own PRE_LOAD_SCREEN for that floor, once the mod's callbacks have read its
--- transition, and sends it with the floor that load is going to
--- (module.sendFoldState). The returning player waits in the camp for it, warps there,
--- and puts it in at the head of their load and again at its tail, over whatever
--- their own callbacks made of the camp. Nobody else's game is touched.
---
--- That floor and the one after it are the returning player's probation: if their
--- floor comes out different from the host's, or the mod's run does, or they drift
--- from the host's positions, they go back to the camp and join the next run, and the
--- others play on as if they had stayed away. A hosted mod nothing here can hand over
--- still means the next run, as in dev85. `mo_midrunjoin.on` in the pack folder folds
--- them in regardless.
-module.midRunJoinAllowed = false
-pcall(function()
-    local probe = io.open(PackPath("mo_midrunjoin.on"), "r")
-    if probe ~= nil then
-        probe:close()
-        module.midRunJoinAllowed = true
-    end
-end)
-module.pendingRunState = nil -- the host's copy of the hosted mods' run, for this load's head
-module.foldTail = nil        -- ...and for its tail, over what this machine's callbacks did
-module.foldIn = nil          -- { slots, ord, decided, cap }: a fold-in, on probation
-module.foldWait = nil        -- { floor, untilMs }: a returning player, waiting for the run
-module.foldSendTail = false  -- the world host that folded them in: send it from our tail
-module.foldFailed = {}       -- slot -> true: bringing this player back failed this run
-module.joinWaiting = {}      -- slot -> name: returning players a transition will bring in
---- How long a returning player waits in the camp for the host's copy of the run.
-module.FOLD_WAIT_MS = 10000
-
---- Should a player coming back now wait for the next run instead?
---- @param slot integer?
---- @return boolean defer
---- @return string? why # for the players: what is in the way
-function module.deferMidRunJoin(slot)
-    if slot ~= nil and module.foldFailed[slot] then
-        return true, "bringing them back already failed once this run"
-    end
-    if module.midRunJoinAllowed or ModHost == nil or ModHost.hostedPacks == nil then
-        return false
-    end
-    local ok, packs = pcall(ModHost.hostedPacks)
-    if not ok or type(packs) ~= "table" or #packs == 0 then
-        return false
-    end
-    if type(ModHost.runStateSupported) ~= "function" then
-        return true, module.hostedModName() .. " can't hand its run over"
-    end
-    local okRun, supported, why = pcall(ModHost.runStateSupported)
-    if okRun and supported == true then
-        return false
-    end
-    return true, string.format("%s can't hand its run over (%s)", module.hostedModName(),
-        tostring(okRun and why or supported))
-end
-
---- The world host decided a returning player waits for the next run: everyone hears
---- why, and nobody keeps a pending fold-in a later world host would act on.
---- @param payload { slots: integer[], names: table<string, string>, why: string }
-function module.onJoinDefer(payload)
-    if type(payload) ~= "table" then
-        return
-    end
-    joinPending = false
-    module.joinWaiting = {}
-    local why = tostring(payload.why or "?")
-    local names = {}
-    local mine = false
-    for _, s in ipairs(type(payload.slots) == "table" and payload.slots or {}) do
-        local slot = math.floor(tonumber(s) or -1)
-        mine = mine or slot == Network.slot
-        names[#names + 1] = tostring(type(payload.names) == "table" and payload.names[tostring(slot)]
-            or ("player " .. slot))
-    end
-    local who = #names > 0 and table.concat(names, ", ") or "A player"
-    if mine then
-        toast("You'll join the next run: " .. why)
-    elseif runActive and Network.isInRun() then
-        toast(string.format("%s is back, and will join the next run: %s", who, why))
-    end
-    if DesyncLog ~= nil then
-        DesyncLog.event("rejoin DEFERRED: %s waits for the next run -- %s", who, why)
-    end
-end
-
---- World host only: tell everyone the returning players wait for the next run.
---- @param why string
-function module.deferJoin(why)
-    local slots, names = {}, {}
-    for slot, name in pairs(module.joinWaiting) do
-        slots[#slots + 1] = slot
-        names[tostring(slot)] = name
-    end
-    table.sort(slots)
-    Network.sendEvent("joindefer", { slots = slots, names = names, why = why })
-end
-
---- Put the world host's copy of the hosted mods' run into this machine's mods: a
---- returning player's, at the head of the fold-in floor's load and (`again`) at its
---- tail.
---- @param states table<string, string>
---- @param again boolean?
-function module.applyHostedRunState(states, again)
-    if ModHost == nil or type(ModHost.applyRunState) ~= "function" then
-        return
-    end
-    local ok, lines, all = pcall(ModHost.applyRunState, states)
-    if not ok then
-        lines, all = { "FAILED: " .. tostring(lines) }, false
-    end
-    if DesyncLog ~= nil then
-        for _, line in ipairs(lines) do
-            DesyncLog.event("hosted run state from the world host%s: %s",
-                again and " (again, at the end of the load)" or "", tostring(line))
-        end
-    end
-    if all ~= true then
-        errorf("the hosted mods' run was not all put back for this fold-in")
-        -- the one coming back has none of the run without it: say so now, not
-        -- once their floor comes out wrong
-        module.foldVerdict("run")
-    end
-end
-
---- While a fold-in is on probation, write the hosted mods' run as THIS machine has it
---- into the log, so two logs can be set side by side. Once for the fold-in, at the
---- first difference, and never off probation.
---- @param why string
-function module.logRunState(why)
-    local fold = module.foldIn
-    if fold == nil or fold.logged or DesyncLog == nil or ModHost == nil
-        or type(ModHost.captureRunState) ~= "function" then
-        return
-    end
-    fold.logged = true
-    local ok, states = pcall(ModHost.captureRunState)
-    if not ok or type(states) ~= "table" then
-        return
-    end
-    for packDir, blob in pairs(states) do
-        DesyncLog.event("hosted run state here (%s), %s: %s", tostring(why), tostring(packDir),
-            tostring(blob):sub(1, 6000))
-    end
-end
-
--- a module field, not a local: this chunk is at Lua's 200-local limit
-module.FOLD_WHY = {
-    floor = "your floor came out different from the host's",
-    run = "the mod's run did not come across",
-    positions = "your game drifted from the host's",
-    late = "the host's game did not send the run in time",
-}
-
---- A non-host compared what it just checked with the world host's: `problem` names
---- what differed ("floor", "run", "positions"), or nil for nothing. On the floor a
---- hosted fold-in brought someone back on and the one after it, a difference that
---- involves a returning player -- they are the one comparing, or the host they
---- compare with -- is that fold-in failing: they go back to the camp
---- (module.onFoldFail). Past those floors, or between two players who were in the
---- run all along, it is not this.
---- @param problem string?
-function module.foldVerdict(problem)
-    local fold = module.foldIn
-    if fold == nil or fold.decided then
-        return
-    end
-    if levelOrdinal > fold.ord + 2 then
-        module.foldIn = nil -- the probation is behind us, and it held
-        return
-    end
-    if problem == nil then
-        return
-    end
-    local host = Network.hostSlot()
-    local involved = false
-    for _, slot in ipairs(fold.slots) do
-        if slot == Network.slot or slot == host then
-            involved = true
-        end
-    end
-    if not involved then
-        return
-    end
-    fold.decided = true
-    Network.sendEvent("foldfail", { slots = fold.slots, why = tostring(problem) })
-end
-
---- A fold-in failed: the players it brought back go back to the camp and join the
---- next run, and the world host will not try again for them this run.
---- @param payload { slots: integer[], why: string }
-function module.onFoldFail(payload)
-    if type(payload) ~= "table" or type(payload.slots) ~= "table" then
-        return
-    end
-    local why = tostring(payload.why or "?")
-    local mine, names, fresh = false, {}, false
-    for _, s in ipairs(payload.slots) do
-        local slot = math.floor(tonumber(s) or -1)
-        fresh = fresh or not module.foldFailed[slot]
-        module.foldFailed[slot] = true
-        mine = mine or slot == Network.slot
-        names[#names + 1] = tostring((Network.playerNames or {})[tostring(slot)] or ("player " .. slot))
-    end
-    if not fresh then
-        -- said already: with a returning player as the world host, every other
-        -- player finds the difference and says so
-        return
-    end
-    if DesyncLog ~= nil then
-        DesyncLog.event("fold-in FAILED (%s): %s back to the camp, to join the next run",
-            why, table.concat(names, ", "))
-    end
-    -- the mod's run as this machine has it, beside the other machines' logs
-    module.logRunState("the fold-in failed")
-    module.foldIn = nil
-    if not runActive or not Network.isInRun() then
-        return
-    end
-    if mine then
-        module.backToCamp(why)
-    else
-        toast(string.format("%s couldn't be brought back into this run, and will join the next one",
-            table.concat(names, ", ")))
-    end
-end
-
---- This machine's player was being brought back, and it did not work: out of the
---- run and back to the camp, to join the next one.
---- @param why string
-function module.backToCamp(why)
-    toast("Couldn't bring you back into this run: " .. (module.FOLD_WHY[why] or why)
-        .. ". You'll join the next one.")
-    clearRunState("fold-in failed (" .. why .. ")")
-    InputSync.endSession()
-    Network.endMyRun()
-    moWarp(1, 1, THEME.BASE_CAMP)
-end
-
---- The world host that folded a player in, at the END of its own PRE_LOAD_SCREEN for
---- the fold-in floor (module.onFoldTail): the hosted mods' run as their load
---- callbacks have just left it, and the floor this load is going to, for the
---- returning player (module.onFoldState). Sent at once: the engine builds the floor
---- next, and nothing of ours runs until it has.
-function module.sendFoldState()
-    local fold = module.foldIn
-    if fold == nil or fold.decided then
-        return
-    end
-    local st = get_local_state()
-    local dest = { w = st.world_next, l = st.level_next, t = st.theme_next }
-    local states, why = nil, "this build can't hand it over"
-    if ModHost ~= nil and type(ModHost.captureRunState) == "function" then
-        local ok, got, gotWhy = pcall(ModHost.captureRunState)
-        if ok then
-            states, why = got, gotWhy
-        else
-            why = tostring(got)
-        end
-    end
-    if type(states) == "table" then
-        if DesyncLog ~= nil then
-            DesyncLog.event("fold-in: sent the hosted mods' run as this load left it, to %s-%s",
-                tostring(dest.w), tostring(dest.l))
-        end
-        Network.sendEvent("foldstate", { slots = fold.slots, ord = fold.ord, dest = dest,
-            mod = states })
-    else
-        -- nothing to bring them back with after all: they go back to the camp
-        if DesyncLog ~= nil then
-            DesyncLog.event("fold-in: the hosted mods' run could not be taken at the load (%s)",
-                tostring(why))
-        end
-        fold.decided = true
-        Network.sendEvent("foldfail", { slots = fold.slots, why = "run" })
-    end
-    if Network.flushEvents ~= nil then
-        pcall(Network.flushEvents)
-    end
-end
-
---- A returning player, waiting in the camp: the world host's copy of the run has
---- come. Keep it for this machine's load, and go to the floor the host's own load
---- is going to.
---- @param payload { slots: integer[], ord: integer, dest: table, mod: table<string, string> }
-function module.onFoldState(payload)
-    local wait = module.foldWait
-    if wait == nil or type(payload) ~= "table" or type(payload.mod) ~= "table" then
-        return
-    end
-    local mine = false
-    for _, s in ipairs(type(payload.slots) == "table" and payload.slots or {}) do
-        mine = mine or math.floor(tonumber(s) or -1) == Network.slot
-    end
-    if not mine then
-        return
-    end
-    module.foldWait = nil
-    module.pendingRunState = payload.mod
-    module.foldTail = payload.mod
-    local at = type(payload.dest) == "table" and payload.dest or {}
-    local floor = type(wait.floor) == "table" and wait.floor or {}
-    moWarp(math.floor(tonumber(at.w) or tonumber(floor.w) or 1),
-        math.floor(tonumber(at.l) or tonumber(floor.l) or 1),
-        math.floor(tonumber(at.t) or tonumber(floor.t) or THEME.DWELLING))
-end
-
---- A returning player who has waited too long for the host's copy of the run goes
---- back to the camp, and joins the next run. GUI frames: it runs whatever the camp
---- is doing.
-function module.pollFoldWait()
-    local wait = module.foldWait
-    if wait == nil then
-        return
-    end
-    if not runActive or not Network.isInRun() then
-        module.foldWait = nil
-        return
-    end
-    if get_ms() < wait.untilMs then
-        return
-    end
-    module.foldWait = nil
-    local fold = module.foldIn
-    local slots = fold ~= nil and fold.slots or { Network.slot }
-    if fold ~= nil then
-        fold.decided = true
-    end
-    if DesyncLog ~= nil then
-        DesyncLog.event("fold-in FAILED (late): no run from the host after %d ms",
-            module.FOLD_WAIT_MS)
-    end
-    Network.sendEvent("foldfail", { slots = slots, why = "late" })
-    -- now, not when the event comes back round: it may be the connection that failed
-    module.backToCamp("late")
-end
-
---- PRE_LOAD_SCREEN, after the hosted mods' own callbacks (a tail, installed by
---- installRunResetWindow), on the fold-in floor's load: a returning player puts the
---- host's copy of the run in again, over whatever their own callbacks made of the
---- camp, and the world host that folded them in sends its own (sendFoldState).
-function module.onFoldTail()
-    if not runActive or not Network.isInRun() then
-        return
-    end
-    if get_local_state().screen_next ~= SCREEN.LEVEL then
-        return
-    end
-    if module.foldTail ~= nil then
-        local states = module.foldTail
-        module.foldTail = nil
-        module.applyHostedRunState(states, true)
-    end
-    if module.foldSendTail then
-        module.foldSendTail = false
-        module.sendFoldState()
-    end
-end
-
---- The hosted mods' own names, for a toast (InputSync names them the same way).
---- @return string
-function module.hostedModName()
-    if InputSync ~= nil and InputSync.hostedModName ~= nil then
-        local ok, name = pcall(InputSync.hostedModName)
-        if ok and type(name) == "string" then
-            return name
-        end
-    end
-    return "A hosted mod"
-end
-
---- Fold a readied late-joiner into the run at the NEXT floor. The world host does
---- it DURING the screen transition — BEFORE the next floor generates — so the
---- floor loads exactly ONCE and the joiner rides the identical generation (the
---- earlier post-generation trigger regenerated the floor a second time, and the
---- determinism shim's per-floor RNG reseed diverged on that repeat → different
---- layout even with a matching seed). Mirrors the resync's advance-to-next-floor
---- warp (nextFloorSeed, currentFloorOrd+1) but rides run_start so the not-yet-in-
---- run joiner can apply it too. If no transition comes (e.g. a wipe first), the
---- joiner still comes in via the next run_start (Phase 1).
-local function pollJoinAtTransition()
-    if not joinPending or not runActive or not Network.isInRun() then
-        return
-    end
-    if not Network.isWorldHost() or nextFloorSeed == nil then
-        return
-    end
-    local state = get_local_state()
-    if state.screen ~= SCREEN.TRANSITION or state.loading ~= FADE.NONE then
-        return -- only on the settled transition screen, before the next floor loads
-    end
-    joinPending = false
-    local dest = { w = state.world_next, l = state.level_next, t = state.theme_next }
-    local st = captureStateSync(true)
-    -- the hosted mods' own run comes from this machine's own load of that floor (see
-    -- "bringing a player back"): `cap` says who sends it, so the returning player
-    -- waits for it. One whose run nothing here can hand over means the next run, as
-    -- dev85 had it.
-    local okPacks, packs = pcall(function() return ModHost ~= nil and ModHost.hostedPacks() or {} end)
-    if okPacks and type(packs) == "table" and #packs > 0 then
-        local supported, why = false, "this build can't hand it over"
-        if ModHost.runStateSupported ~= nil then
-            local okSup, got, gotWhy = pcall(ModHost.runStateSupported)
-            if okSup then
-                supported, why = got == true, gotWhy
-            else
-                why = tostring(got)
-            end
-        end
-        if supported then
-            st.cap = Network.slot
-        elseif not module.midRunJoinAllowed then
-            module.deferJoin(string.format("%s can't hand its run over (%s)",
-                module.hostedModName(), tostring(why)))
-            return
-        end
-    end
-    module.joinWaiting = {}
-    Network.requestJoinFloor(dest, nextFloorSeed, currentFloorOrd + 1, st)
 end
 
 -- -------------------------------------------------------------- floor resync
@@ -3416,8 +3052,8 @@ end
 --- @param dest { w: integer, l: integer, t: integer }?
 --- @param withRunFlags boolean? # also sync quest/presence flags. A STALL resync
 ---   leaves them out (peers already share them — the proven path). A per-floor
----   DIGEST resync sets it: a mid-run JOINER (or any client whose flags drifted)
----   needs them or its floor never converges to the host's and it stays lost.
+---   DIGEST resync sets it: a client whose flags drifted needs them, or its floor
+---   never converges to the host's and it stays lost.
 --- @return boolean
 local function broadcastFloorWarp(dest, withRunFlags)
     if dest == nil then
@@ -3441,6 +3077,9 @@ local function broadcastFloorWarp(dest, withRunFlags)
         w = dest.w, l = dest.l, t = dest.t,
         a = seed[1], b = seed[2], ord = ord, q = mySeq + 8,
         st = captureStateSync(withRunFlags),
+        dk = InputSync.droppedSlots(ord == currentFloorOrd), -- (whose things lie, or lay, in our world)
+        -- whoever is sent past a door has not taken what it said of that (dev131)
+        house = House ~= nil and House.counts() or nil,
     })
     return true
 end
@@ -3457,25 +3096,45 @@ end
 --- an advance — we haven't gone anywhere, the floor is just wrong). Rate-limited
 --- like every resync, and bounded by MAX_DIGEST_RESYNCS so a divergence the state
 --- snapshot can't heal leaves the on-screen notice up instead of warp-looping.
-function module.requestFloorRegen()
+--- @param autoSeq integer? # only for a confirmed AUTO RESYNC FLOOR offer
+--- @param autoFrame integer?
+function module.requestFloorRegen(autoSeq, autoFrame)
+    -- Every way out says so (dev99): room OAJZ asked for one after a drill came back
+    -- different, and neither machine's log told whether it was sent, or why not.
+    -- Once per reason a few seconds: some callers ask every frame.
+    local function notAsked(why)
+        local at = get_ms()
+        if DesyncLog ~= nil and DesyncLog.event ~= nil
+            and (module.regenNotAskedWhy ~= why or at - (module.regenNotAskedAt or 0) > 5000) then
+            module.regenNotAskedWhy, module.regenNotAskedAt = why, at
+            DesyncLog.event("resync of this floor NOT asked for: %s", why)
+        end
+    end
     if not runActive or not Network.isInRun() or not InputSync.hasStarted() then
-        return
+        return notAsked("not in a run")
     end
     if Network.isWorldHost() then
-        return -- the host's world is the reference; it never regenerates to itself
+        -- the host's world is the reference; it never regenerates to itself
+        return notAsked("this machine is the world host, whose world is the reference")
+    end
+    if Joins ~= nil and Joins.isNew() then
+        return notAsked("this game has just come into the run, and nobody loads a floor again for that")
     end
     local now = get_ms()
     if now < awaitingRestartUntil or now - lastResyncMs < 8000 then
-        return
+        return notAsked(now < awaitingRestartUntil and "a restart is on its way"
+            or "a resync was asked for less than 8 s ago")
     end
     if digestResyncStreak >= MAX_DIGEST_RESYNCS then
-        return -- gave up on THIS floor: repeated resyncs didn't converge, don't warp-loop
+        -- gave up on THIS floor: repeated resyncs didn't converge, don't warp-loop
+        return notAsked("this floor's resyncs did not hold")
     end
     if digestGaveUp then
-        return -- persistent whole-run divergence: stop, notice stays up
+        -- persistent whole-run divergence: stop, notice stays up
+        return notAsked("resyncs are given up for this run")
     end
     if currentFloor == nil then
-        return
+        return notAsked("no floor generated yet")
     end
     -- Circuit breaker: resyncing this OFTEN across a run means something keeps
     -- diverging that a floor resync can't heal (a mod behaving non-deterministically,
@@ -3498,8 +3157,13 @@ function module.requestFloorRegen()
     digestResyncTimes[#digestResyncTimes + 1] = now
     digestResyncStreak = digestResyncStreak + 1
     lastResyncMs = now
+    if DesyncLog ~= nil and DesyncLog.event ~= nil then
+        DesyncLog.event("resync of this floor (%d-%d) asked of the world host", currentFloor.w,
+            currentFloor.l)
+    end
     Network.sendEvent("resync_req",
-        { regen = 1, w = currentFloor.w, l = currentFloor.l, t = currentFloor.t })
+        { regen = 1, w = currentFloor.w, l = currentFloor.l, t = currentFloor.t, r = module.runToken,
+            auto = autoSeq, frame = autoFrame })
 end
 
 --- Called (rate-limited) when the lockstep gate has been stalled against a
@@ -3507,7 +3171,13 @@ end
 --- The resync always moves the party FORWARD, never back onto the desynced
 --- floor (advancing is the only escape that can't loop).
 function module.requestFloorResync()
-    if not runActive or not Network.isInRun() or not InputSync.hasStarted() then
+    if not runActive or not Network.isInRun() or not InputSync.hasStarted()
+        or (ServerReturn ~= nil and ServerReturn.onTrial()) then
+        return
+    end
+    -- (behind: with somebody else stuck below us, who is new asks like everybody)
+    if Joins ~= nil and Joins.isNew() and InputSync.stallDesyncRole() == "behind" then
+        Joins.cannot("behind", InputSync.position())
         return
     end
     local now = get_ms()
@@ -3533,6 +3203,10 @@ end
 --- that advanced; an empty request is just a nudge (useful when the HOST is
 --- the one that advanced and its own detector hasn't fired yet).
 local function onResyncReq(payload, originSlot)
+    if originSlot == 0 then
+        module.floorAgain(payload)
+        return
+    end
     if not Network.isWorldHost() or originSlot == Network.slot then
         return
     end
@@ -3541,6 +3215,11 @@ local function onResyncReq(payload, originSlot)
     end
     local now = get_ms()
     if now < awaitingRestartUntil or now - lastResyncMs < 8000 then
+        if type(payload) == "table" and tonumber(payload.regen) == 1 and DesyncLog ~= nil
+            and DesyncLog.event ~= nil then
+            DesyncLog.event("resync asked by slot %s: not answered, one went out moments ago",
+                tostring(originSlot))
+        end
         return
     end
     -- A per-floor world-digest mismatch (regen=1): a client's copy of THIS floor
@@ -3549,13 +3228,34 @@ local function onResyncReq(payload, originSlot)
     -- place. Guarded so a stale request can't warp anyone off their floor: only
     -- when we are still ON a level and it is the exact floor the client named.
     if type(payload) == "table" and tonumber(payload.regen) == 1 then
-        if currentFloor ~= nil and currentFloorSeed ~= nil
+        if not module.sameRun(payload.r) then
+            return -- still 1-1 after an instant restart, but a different run
+        end
+        -- The automatic fallback costs everyone this floor's progress.
+        -- Verify our offer again, and remember the ordinal across a
+        -- regeneration, which changes the sequence but keeps the floor.
+        local auto = payload.auto ~= nil
+        if auto and (payload.r == nil or not Network.isServer()
+            or module.simRun.autoFloor == currentFloorOrd
+            or not InputSync.canRecover(originSlot, payload.auto, payload.frame)) then
+            return
+        end
+        local answered = currentFloor ~= nil and currentFloorSeed ~= nil
             and math.floor(tonumber(payload.w) or -1) == currentFloor.w
             and math.floor(tonumber(payload.l) or -1) == currentFloor.l
             and get_local_state().screen == SCREEN.LEVEL
             and get_local_state().loading == FADE.NONE
-            and broadcastFloorWarp(currentFloor, true) then -- WITH run flags: converge a joiner
+            and broadcastFloorWarp(currentFloor, true) -- WITH run flags: it came out differently
+        if answered then
+            if auto then
+                module.simRun.autoFloor = currentFloorOrd
+            end
             lastResyncMs = now
+        end
+        if DesyncLog ~= nil and DesyncLog.event ~= nil then
+            DesyncLog.event("resync of %s-%s asked by slot %s: %s", tostring(payload.w),
+                tostring(payload.l), tostring(originSlot), answered and "this floor sent again"
+                or "not answered (another floor, a load under way, or no seed of it)")
         end
         return
     end
@@ -3582,18 +3282,47 @@ local function onResyncReq(payload, originSlot)
     end
 end
 
+--- The relay: this floor came out differently on some of the games, and `by` has the one the
+--- room goes by (server/referee.py). That game sends everybody there once more, with its seed and
+--- all it carried there, whether it is the world host or not. The others take it from that one.
+--- @param p { w: integer, l: integer, by: integer }
+function module.floorAgain(p)
+    if type(p) ~= "table" or (Network.refLevel or 0) < 2 or not runActive or not Network.isInRun() then
+        return
+    end
+    module.warpFrom = math.tointeger(tonumber(p.by))
+    if module.warpFrom ~= Network.slot then
+        return
+    end
+    local state = get_local_state()
+    local sent = get_ms() >= awaitingRestartUntil and currentFloor ~= nil and currentFloorSeed ~= nil
+        and p.w == currentFloor.w and p.l == currentFloor.l
+        and state.screen == SCREEN.LEVEL and state.loading == FADE.NONE and broadcastFloorWarp(currentFloor, true)
+    if sent then
+        lastResyncMs = get_ms()
+    end
+    if DesyncLog ~= nil and DesyncLog.event ~= nil then
+        DesyncLog.event("the relay goes by our %s-%s: %s", tostring(p.w), tostring(p.l), sent
+            and "sent to everybody" or "not sent (another floor, a load under way, or no seed of it)")
+    end
+end
+
 --- Every machine (host included, via its own echo) applies the resync warp.
 --- Deferred while a load is in flight: warping mid-fade is asking for trouble.
 --- @param payload { w:integer, l:integer, t:integer, a:integer, b:integer, ord:integer, q:integer }
 --- @param originSlot integer
 local function onFloorWarp(payload, originSlot)
-    if originSlot ~= Network.hostSlot() then
+    if originSlot ~= Network.hostSlot() and originSlot ~= module.warpFrom then
         return
+    end
+    if originSlot == module.warpFrom then
+        module.warpFrom = nil
     end
     if not runActive or not Network.isInRun() then
         return
     end
     pendingWarp = payload
+    InputSync.loadsAgain(math.floor(tonumber(payload.q) or 0))
 end
 
 local function applyPendingWarp()
@@ -3622,6 +3351,9 @@ local function applyPendingWarp()
     pendingWarp = nil
     pendingRunSeed = { math.floor(tonumber(p.a) or 0), math.floor(tonumber(p.b) or 0) }
     pendingStateSync = type(p.st) == "table" and p.st or nil
+    if House ~= nil and p.house ~= nil then
+        House.take(p.house)
+    end
     levelOrdinal = math.floor(tonumber(p.ord) or 0)
     hostSeeds = {}
     -- a rebase can move the ordinal BACKWARDS, so forget what we published or the
@@ -3630,6 +3362,9 @@ local function applyPendingWarp()
     publishedSeedOrd = nil
     runEndedNoticeMs = nil
     InputSync.rebase(math.floor(tonumber(p.q) or 0))
+    if type(p.dk) == "table" then
+        InputSync.setDropped(p.dk)
+    end
     errorf("floor resync: warping to %s-%s on the host's seed",
         tostring(p.w), tostring(p.l))
     if DesyncLog ~= nil then
@@ -3645,7 +3380,7 @@ local function applyPendingWarp()
     toast(string.format("Players desynced — resyncing to floor %s-%s!",
         tostring(p.w), tostring(p.l)))
     moWarp(math.floor(tonumber(p.w) or 1), math.floor(tonumber(p.l) or 1),
-        math.floor(tonumber(p.t) or 1))
+        math.floor(tonumber(p.t) or 1), nil, p.clk)
 end
 
 -- -------------------------------------------------------------- instant restart
@@ -3654,6 +3389,21 @@ end
 --- to everyone. Resent under one nonce until run_start arrives, so a lost
 --- datagram can't strand the request.
 local function hostBeginRestart()
+    -- A restart is the players' to ask for. Room EVVR's server, passing through its
+    -- own menus, asked anyway and drew `not_host` from the relay four times.
+    if Network.isServer() then
+        if DesyncLog ~= nil then
+            DesyncLog.event("hostBeginRestart skipped: a simulation server never restarts the run")
+        end
+        return
+    end
+    -- Nor does anybody restart the run that the others are in without them. The relay says so as well (restartRefused), but the
+    -- host's game would be asked before that for what the mods are on, in the middle of the run.
+    if module.runWithoutUs() or Network.roomStarted and not Network.isInRun() and get_local_state().screen == SCREEN.CAMP then
+        lobbyRestartAttempts = 0
+        module.tellRunIsOn()
+        return
+    end
     if DesyncLog ~= nil then
         DesyncLog.event("hostBeginRestart -> requesting run_start")
     end
@@ -3661,7 +3411,15 @@ local function hostBeginRestart()
     lastResyncMs = get_ms() -- keep the stall detector quiet meanwhile
     restartNonce = string.format("r%d", get_ms())
     restartResendMs = get_ms()
-    Network.requestRestart(restartNonce)
+    -- the screen it is pressed on, said again with every resend: a simulation server
+    -- only takes a run that starts from the screen its own game is on (dev89)
+    module.restartFrom = module.screenClass(false)
+    Network.lastErrorCode = nil -- what comes back now is the answer to this
+    if module.everybodyHasIt() then
+        Network.requestRestart(restartNonce, module.restartFrom)
+    else
+        restartResendMs = 0 -- (it goes as soon as they do, see pollRestartResend)
+    end
 end
 
 --- @return integer # how many players have voted this round
@@ -3674,8 +3432,10 @@ local function countRestartVotes()
 end
 
 --- Count votes and, once every present player has voted, restart. Every machine
---- clears its tally in lockstep; only the lobby host actually asks the server
---- (which dedups the request), and run_start then reloads everyone together.
+--- clears its tally in lockstep; one of them asks the server (which dedups the
+--- request), and run_start then reloads everyone together. It is the lowest slot still
+--- in the run (dev131). Until then it was the lobby host, who may be in the camp and
+--- have no vote to count: then nobody asked, and the restart never came.
 local function tallyRestartVotes()
     if not runActive or not Network.isInRun() then
         return
@@ -3692,7 +3452,7 @@ local function tallyRestartVotes()
         if DesyncLog ~= nil then
             DesyncLog.event("restart vote PASSED (%d/%d) host=%s", votes, total, tostring(Network.isHost()))
         end
-        if Network.isHost() then
+        if InputSync.lowestActiveSlot() == Network.slot then
             hostBeginRestart()
         end
     end
@@ -3748,6 +3508,120 @@ local function readQuestResetState()
     return nil
 end
 
+-- Local-only screens reachable from the in-run pause menu. Opening one starts a
+-- REAL screen load, which takes that machine out of the shared simulation.
+-- Deliberately NOT MENU/TITLE: quitting to the menu is the leave path, owned by
+-- pollQuitLeave.
+local MENU_SCREENS = {}
+pcall(function()
+    MENU_SCREENS[SCREEN.OPTIONS] = true
+    MENU_SCREENS[SCREEN.PLAYER_PROFILE] = true
+    MENU_SCREENS[SCREEN.LEADERBOARD] = true
+end)
+local menuScreenNoticeMs = 0
+
+-- Where this game was going, as of its last frame without a press: on which screen that was, how
+-- far its fade, to which screen, and which floor comes next.
+module.goes = {}
+
+--- @param state StateMemory
+function module.noteGoing(state)
+    if MENU_SCREENS[state.screen_next] then
+        return -- (that is called off as well, see suppressMenuScreens)
+    end
+    local goes = module.goes
+    goes.on, goes.loading, goes.screen = state.screen, state.loading, state.screen_next
+    goes.w, goes.l, goes.t = state.world_next, state.level_next, state.theme_next
+    goes.left, goes.length, goes.held, goes.time = state.fade_timer, state.fade_length, state.pause & 2 ~= 0, state.time_level
+end
+
+--- ...and once more after the hosted mods' own callbacks before an update, after one and for the picture. One that closes its book there lets the floor fade
+--- in, and a press right after that took it back for good: that game stood there. (A mod can press it as well, and a way that it takes right after a press is
+--- that restart too. suppressRestartFade calls it off, and before the update that is about to come if there is one: the world stands still in a fade, and that of
+--- this game would be a frame behind the others' from then on.)
+--- @param updates boolean? # an update is about to come
+function module.noteAfterTheMods(updates)
+    local state = get_local_state()
+    module.carryOn(state)
+    if state.quest_flags & QUEST_RESET ~= 0 or get_ms() < restartSuppressUntil and (state.loading == FADE.OUT or state.loading == FADE.LOAD) then
+        if updates and Network.isInRun() and not module.warpIsOurs(state) then
+            module.suppressRestartFade()
+        end
+    elseif module.goes.on == state.screen then
+        module.noteGoing(state)
+    end
+end
+
+function module.noteBeforeAnUpdate()
+    module.noteAfterTheMods(true)
+end
+
+--- Everybody is dead, and this game is on its way to the death screen, as every other one in the run
+--- is. A press does not take that back (dev131). It did, for half a second, and that game stood on
+--- a floor of its own with everybody dead, while the others were through and left the room.
+--- @param state StateMemory
+--- @return boolean
+function module.toTheEnd(state)
+    return state.screen == SCREEN.LEVEL and state.loading ~= FADE.NONE and state.screen_next == SCREEN.DEATH
+        and InputSync.wiped() and not module.goes.killed
+end
+
+--- A restart was pressed and is not to happen: everything goes on as if it had not been pressed.
+--- The press writes its own destination over the one there was (the engine 1-1, a mod a place of
+--- its own). Until dev129 a transition's door led back to the floor we had come from then, and
+--- who pressed it while the party was leaving a floor stayed there alone. Until dev133 that was so
+--- on any other way than through a door or to the death screen: a mod's to another floor, and
+--- whoever had just ended their adventure. And until dev135 a screen that was fading in stood for good:
+--- the game holds the world by a pause (2) from the start of a load on, and takes it down itself only as
+--- that fade is over. The others waited. Dev138: the update that ends that fade moves the world as well. If
+--- the press came in that very one, the fade is over and is not put back. Else that one would be played
+--- twice, and this game would be a frame ahead of the others for the whole floor.
+--- @param state StateMemory
+--- @return boolean # whether this game was on its way to another screen before the press: that fade goes on
+function module.unpress(state)
+    local goes, screen = module.goes, state.screen
+    local here = goes.on == screen
+    local leaving = here and (goes.loading == FADE.OUT or goes.loading == FADE.LOAD)
+    state.screen_next = leaving and goes.screen or screen
+    if goes.w ~= nil and (here or screen == SCREEN.TRANSITION) then
+        state.world_next, state.level_next, state.theme_next = goes.w, goes.l, goes.t
+    else
+        state.world_next, state.level_next, state.theme_next = state.world, state.level, state.theme
+    end
+    if leaving then
+        return true
+    end
+    local held = state.pause & 2 ~= 0
+    local over = here and goes.loading == FADE.IN and goes.time ~= state.time_level
+    if here and goes.loading == FADE.IN and not over or not here and held then -- (or else the load has only just been made)
+        state.loading = FADE.IN
+        if here then
+            pcall(function() state.fade_timer, state.fade_length = goes.left, goes.length end)
+        end
+    else
+        state.loading = FADE.NONE
+        if held and here and (over or not goes.held) then
+            state.pause = state.pause & ~2 -- (what was called off had gone so far. A mod's own stays)
+        end
+    end
+    return false
+end
+
+--- Whether a fade that begins a moment after a press is the party's own way: through a door, to the end of the game, or wherever a mod takes them. A restart
+--- goes to where a run begins, which is 1-1 or the place where this one did, and a transition's door may lead there as well. Until dev135 any way but
+--- the one through a door was taken for the restart's, and whoever had pressed it just before that stayed behind. (No hosted mod hears
+--- of a press that is taken back, so none sends it to a place of its own. Whether the way to the death screen is the party's is toTheEnd's to say.)
+--- @param state StateMemory
+--- @return boolean
+function module.isThePartysWay(state)
+    local goes, w, l, t = module.goes, state.world_next, state.level_next, state.theme_next
+    if state.screen_next ~= SCREEN.LEVEL then
+        return state.screen_next ~= SCREEN.DEATH
+    end
+    return state.screen == SCREEN.TRANSITION and w == goes.w and l == goes.l and t == goes.t
+        or (w ~= 1 or l ~= 1) and (w ~= state.world_start or l ~= state.level_start or t ~= state.theme_start)
+end
+
 --- Called from inputSync's PRE_UPDATE every frame. If the player triggered an
 --- instant restart mid-run, squash its fade before it can disengage the
 --- lockstep gate — otherwise the presser stops feeding inputs (freezing the
@@ -3781,6 +3655,8 @@ function module.suppressRestartFade()
         if not runActive or not Network.isInRun() then
             why = "IGNORED: not in a run (runActive=" .. tostring(runActive)
                 .. " inRun=" .. tostring(Network.isInRun()) .. ")"
+        elseif module.warpIsUnderWay() then
+            why = "IGNORED: our own warp is on its way"
         elseif get_ms() < suppressWarpUntil then
             why = string.format("IGNORED: inside our own warp window (%d ms left)",
                 math.floor(suppressWarpUntil - get_ms()))
@@ -3799,17 +3675,32 @@ function module.suppressRestartFade()
         return
     end
     local state = get_local_state()
-    if get_ms() < suppressWarpUntil then
-        return -- our own synchronized warp (run_start / resync): let it proceed
+    if module.warpIsOurs(state) then
+        module.goes.on = nil
+        -- our own synchronized warp (run_start / resync): let it proceed. If the flag is up and that warp has not raised it, we have raised it for
+        -- the mods and they have heard it, or this is a press.
+        module.carryOn(state)
+        local own = module.ownWarp
+        if own ~= nil and not own.through and own.tells ~= "not yet" and state.quest_flags & QUEST_RESET ~= 0
+            and (not own.raised or own.tells ~= nil and own.run ~= "camp") then
+            module.warpGoesOn(state)
+        end
+        if own ~= nil and own.tells == "heard" then
+            own.tells = nil
+        end
+        return
     end
     local screen = state.screen
     if screen ~= SCREEN.LEVEL and screen ~= SCREEN.TRANSITION then
         return -- the post-wipe death screen is handled at PRE_LOAD_SCREEN
     end
-    if (state.quest_flags & QUEST_RESET) ~= 0 then
+    local pressed = (state.quest_flags & QUEST_RESET) ~= 0
+    if pressed then
         -- the player just pressed instant restart: open/refresh the squash
         -- window and count one vote for this round
         restartSuppressUntil = get_ms() + 500
+        -- (it is not known to, but should a press itself kill the party, that is not its end)
+        module.goes.killed = not module.goes.wiped and InputSync.wiped()
         if not restartVoted then
             restartVoted = true
             castRestartVote()
@@ -3827,31 +3718,97 @@ function module.suppressRestartFade()
             -- "restart puts you in your own game". Whatever the destination, a
             -- suppressed restart must go NOWHERE; the fade being in flight is the
             -- only condition that matters.
-            if state.loading ~= FADE.NONE then
-                state.screen_next = state.screen
-                state.world_next = state.world
-                state.level_next = state.level
-                state.theme_next = state.theme
-                state.loading = FADE.NONE
+            -- Except where the party is leaving anyway (dev129): the engine does not begin that
+            -- fade a second time, and the others go. And a restart's own fade leads away. One that a
+            -- screen comes in with is not touched (dev136).
+            if pressed or (state.loading == FADE.OUT or state.loading == FADE.LOAD) and not module.isThePartysWay(state)
+                    and not module.toTheEnd(state) then
+                module.unpress(state)
             end
         end)
     end
+    module.noteGoing(state)
+    module.goes.wiped = InputSync.wiped()
 end
 
--- Local-only screens reachable from the in-run pause menu. Opening one starts a
--- REAL screen load, which takes that machine out of the shared simulation.
--- Deliberately NOT MENU/TITLE: quitting to the menu is the leave path, owned by
--- pollQuitLeave.
-local MENU_SCREENS = {}
-pcall(function()
-    MENU_SCREENS[SCREEN.OPTIONS] = true
-    MENU_SCREENS[SCREEN.PLAYER_PROFILE] = true
-    MENU_SCREENS[SCREEN.LEADERBOARD] = true
-end)
--- the destination the engine legitimately wanted, so cancelling a menu load can
--- never clobber a real next-floor target
-local lastGoodScreenNext = nil
-local menuScreenNoticeMs = 0
+--- A press that is taken back is heard by no hosted mod (dev136). The game makes one in the middle of an update, and the scripts are told right at the end
+--- of that one: ON.RESET, ON.LOADING. suppressRestartFade came after that, before the next update. So the mods of whoever had pressed it began their run
+--- anew, and the others' did not. From then on that game's floors were not the others' any more.
+---
+--- So it is looked for after every update as well, before a mod's callbacks for that. And before those for the two events, in case a script has
+--- raised the flag. When a run does begin again, the mods of every game hear of it, once and in the same place (pollMoWarp).
+--- @param event integer # ON.POST_UPDATE, ON.RESET or ON.LOADING
+--- @return boolean? # false: what this event is about is not so any more (runPass in determinism.lua)
+function module.hidePress(event)
+    local rb = rawget(_G, "Rollback")
+    if rb ~= nil and rb.resimulating == true and rb.forwarding ~= true then
+        return nil -- (a replay: it was taken back the first time)
+    end
+    local own, state = module.ownWarp, get_local_state()
+    local ours = event ~= ON.POST_UPDATE and module.loadIsOurs() and Determinism ~= nil and Determinism.inPass(event)
+    local goesOn = nil
+    module.carryOn(state)
+    if ours and event == ON.LOADING then
+        own.told = own.told or {}
+        if own.told[state.loading] then
+            own.before, own.loads = nil, nil
+            return false -- (they have heard of that already. It was called off in between)
+        end
+        own.told[state.loading] = true
+    end
+    if own ~= nil and own.tells ~= nil then
+        if event == ON.RESET then
+            own.tells = "heard"
+        end
+    elseif event == ON.LOADING and ours and own.run ~= nil then
+        -- They hear of a load twice: as the screen begins to fade out, and right before it (FADE.LOAD). Alone the flag is up both times, and a mod with
+        -- an order of levels of its own knows by it that this is not the way out of a level. So it is up again for these callbacks, and for nobody else.
+        if state.quest_flags & QUEST_RESET == 0 and not module.isTheirWay(state.screen_next) then
+            module.keepOurWay(state)
+            state.quest_flags, own.shown = state.quest_flags | QUEST_RESET, true
+        end
+    elseif state.quest_flags & QUEST_RESET ~= 0 or get_ms() < restartSuppressUntil then
+        local loading = state.loading
+        SafeCall("eventSync:suppressRestartFade", module.suppressRestartFade)
+        if event == ON.RESET then
+            goesOn = state.quest_flags & QUEST_RESET ~= 0
+        elseif event == ON.LOADING then
+            goesOn = state.loading == loading
+        end
+    end
+    if own ~= nil then
+        own.before, own.loads = ours and module.headingFor(state) or nil, nil
+    end
+    return goesOn
+end
+
+--- The hosted mods have heard that a run begins, or of its load, and one of them may have sent it somewhere else. A run out of the camp goes there, as
+--- alone. One that begins again goes where the room has it, as it did until dev135, when a mod had no say in that but on the game of who had pressed it: some
+--- have a place for that which is no floor of a run. But another floor stands that a mod has rolled for as it heard of the load: all games roll the same.
+---
+--- No mod has a say in any other warp of ours: to the floor that is loaded again, to that of a run which this game comes into, or to the camp. One with an
+--- order of levels of its own takes such a load for the way out of the level that it is on, and goes to the next one. So what they have changed is put
+--- back, and no more than that: the player may have ended their adventure in that fade, and goes to the camp.
+--- @param event integer # ON.RESET or ON.LOADING
+function module.afterTheMods(event)
+    local own, state = module.ownWarp, get_local_state()
+    if own == nil or own.before == nil then
+        return
+    end
+    local before, now = own.before, module.headingFor(state)
+    local changed = table.concat(now, "-") ~= table.concat(before, "-")
+    own.before = nil
+    if changed and own.run ~= nil and not module.isTheirWay(before[1]) and (own.run == "camp" or event == ON.LOADING and now[1] == SCREEN.LEVEL) then
+        -- (out of the camp the game goes there by itself. Whoever has not come from there has to be led after the others: the flag of its own is not up)
+        own.to = not (own.run == "camp" and own.raised) and now or nil
+    elseif changed then
+        module.goTo(state, before)
+    end
+    if own.shown then
+        own.shown = nil
+        module.warpGoesOn(state)
+    end
+end
 
 -- ------------------------------------------------- transition exit barrier
 --
@@ -3894,30 +3851,105 @@ local tbar = {
     sentMs = nil,         -- nil = never announced. NOT 0, which reads as
                           -- 'announced at time zero' and skips the first send.
     gaveUp = false,
+    asks = false,         -- alone in the run, and somebody waits in the camp to come in here
+    told = nil,           -- the simulation server's word on this door, sent ahead for the same reason
+    house = nil,          -- what the next floors are built from, for that game's word (src/house.lua)
 }
 
---- Identifies THIS transition, so a readiness signal for the previous one cannot
---- release the next. `level_count` advances once per floor and both machines agree
---- on it -- it is part of the state the floor digest already compares.
---- @param key integer
+--- A server door uses the run ID and lockstep screen. Other rooms keep
+--- identifying transitions by level_count, as older relays expect.
+--- @param key integer?
 local function tbarReset(key)
     tbar.ready = {}
     tbar.key = key
+    tbar.epoch = Network.inputEpoch
+    tbar.plan, tbar.from = nil, nil
+    tbar.released = false
     tbar.holding = false
     tbar.heldMs = 0
     tbar.sentMs = nil
     tbar.gaveUp = false
     tbar.wantNext = nil
     tbar.wantLoading = nil
+    tbar.view = nil
+    tbar.asks, tbar.told, tbar.house = false, nil, nil
+end
+module.resetTransition = tbarReset
+
+--- A player the transition waits for: in the run's roster and not departed. A player
+--- who has left will never say they are done. `coopSlots` is the run's roster from
+--- its start, and keeps a departed player (they are marked gone, not taken out):
+--- counted, they held the rest of the party on the transition for HOLD_MAX_MS (room
+--- XYSS: player 2's game closed at the exit of 1-1, and player 1 and the server
+--- stood on the transition, "waiting for the other players").
+--- @param netSlot integer?
+--- @return boolean
+local function tbarWaitsFor(netSlot)
+    if netSlot == nil then
+        return false
+    end
+    return not (InputSync ~= nil and InputSync.isGone ~= nil and InputSync.isGone(netSlot))
+end
+
+--- Does the relay say where this door leads and with what (server/referee.py)? It does where
+--- no simulation server's game is the world host.
+--- @return boolean
+function tbar.byRelay()
+    return Network.serverFloors == true and (Network.refLevel or 0) >= 2
+        and InputSync ~= nil and InputSync.inRoster(Network.hostSlot())
 end
 
 --- Everyone still IN THE RUN is someone to wait for. A player who left mid-
---- transition is not, and `coopSlots` is the same roster the rest of this file
---- gates on.
+--- transition is not.
 --- @return boolean
 local function tbarEveryoneReady()
+    -- Only the current simulation game or the relay can send a plan, and
+    -- only after all active players voted for this screen.
+    -- A client still loading when a vote arrived need not wait for a
+    -- resend that the relay stops forwarding once this door is closed.
+    if tbar.plan ~= nil then
+        return true
+    end
+    local players = 0
     for _, netSlot in pairs(Network.coopSlots or {}) do
-        if netSlot ~= nil and tbar.ready[math.floor(netSlot)] ~= true then
+        if tbarWaitsFor(netSlot) then
+            if tbar.ready[math.floor(netSlot)] ~= true then
+                return false
+            end
+            players = players + 1
+        end
+    end
+    if (players > 1 or tbar.asks) and tbar.byRelay() then
+        -- the relay's word comes right behind the last of these. Alone nobody needs one, but for
+        -- somebody who comes in here (src/joins.lua)
+        return false
+    end
+    -- ...and a simulation server running this run's world, while it is alive and
+    -- moving. It is the reference every floor is checked against and it can only ever
+    -- be behind, so a door that does not wait for it leaves it further behind on every
+    -- floor: room EVVR's was two screens back by 1-4, and stuck. Older rooms
+    -- use beacon freshness. For a server door a quiet beacon alone cannot
+    -- authorize a different floor. Promotion or HOLD_MAX_MS still frees it.
+    local host = Network.hostSlot ~= nil and Network.hostSlot() or nil
+    if host ~= nil and host ~= 0 and InputSync ~= nil and InputSync.inRoster ~= nil
+        and not InputSync.inRoster(host)
+        and tbar.ready[math.floor(host)] ~= true
+        and (Network.serverFloors or
+            (InputSync.serverWaitable ~= nil and InputSync.serverWaitable(3000, 5000))) then
+        return false
+    end
+    return true
+end
+
+--- True while this transition waits on the simulation server alone (every player is
+--- done with it), so menuUI can say what it is waiting for.
+--- @return boolean
+function module.transitionWaitingOnServer()
+    if not tbar.holding or tbar.gaveUp or tbar.byRelay() then
+        return false
+    end
+    for _, netSlot in pairs(Network.coopSlots or {}) do
+        if tbarWaitsFor(netSlot) and tbar.ready[math.floor(netSlot)] ~= true then
             return false
         end
     end
@@ -3931,17 +3963,449 @@ function module.transitionHolding()
     return tbar.holding and not tbar.gaveUp
 end
 
---- @param payload { k: integer }
+--- @param payload { k: integer, e: integer?, s: integer?, house: integer[]? } # house: from the one whose count
 --- @param originSlot integer
 function module.onTransitionReady(payload, originSlot)
+    if type(payload) ~= "table" then
+        return
+    end
     local key = math.floor(tonumber(payload.k) or -1)
     if key < 0 then
         return
     end
-    if tbar.key ~= key then
+    if Network.serverFloors then
+        local screen = InputSync.position()
+        if payload.e ~= Network.inputEpoch or math.type(payload.s) ~= "integer"
+            or payload.s < screen or payload.s > screen + 1
+            or not InputSync.inRoster(originSlot) or not tbarWaitsFor(originSlot)
+            or (tbar.holding and tbar.key ~= payload.s) then
+            return
+        end
+        key = payload.s
+    end
+    if tbar.key ~= key or tbar.epoch ~= Network.inputEpoch then
         tbarReset(key)
     end
     tbar.ready[math.floor(originSlot)] = true
+    tbar.house = payload.house or tbar.house
+end
+
+-- In QVVL both players reached generation before levelseed on six successive
+-- floors. The simulation game knows the route and the unstepped seed while
+-- all three are still on the transition. Send them together in place of its
+-- ready signal. No save/load or live entity writes are needed.
+function tbar.byte(v, low)
+    return math.type(v) == "integer" and v >= low and v <= 255
+end
+
+function tbar.validTarget(p)
+    return tbar.byte(p.w, 1) and tbar.byte(p.l, 1) and tbar.byte(p.t, 0)
+        and math.type(p.a) == "integer" and math.type(p.b) == "integer"
+        and (p.tt == nil or math.type(p.tt) == "integer" and p.tt >= 0 and p.tt <= 0xFFFFFFFF)
+end
+
+function tbar.validKit(v)
+    return type(v) == "table" and tbar.byte(v[1], 0) and tbar.byte(v[2], 0)
+        and tbar.byte(v[3], 0) and math.type(v[4]) == "integer"
+        and v[4] >= 0 and v[4] <= 0xFFFFFFFF
+end
+
+-- One record per co-op index. Inventory holds the types the engine will
+-- rebuild, never a live entity uid. Keep both metadata words signed, both
+-- conditions boolean and all 30 power-up positions (including empty ones).
+-- A short read must never be interpreted as "remove the rest".
+tbar.gearFields = {
+    "held_item", "held_item_metadata", "mount_type", "mount_metadata",
+    "poison_tick_timer", "cursed", "elixir_buff", "kapala_blood_amount",
+}
+
+function tbar.validGear(v)
+    if type(v) ~= "table" or #v ~= 38 or type(v[6]) ~= "boolean"
+        or type(v[7]) ~= "boolean" or not tbar.byte(v[8], 0) then
+        return false
+    end
+    for _, i in ipairs({2, 4, 5}) do
+        if math.type(v[i]) ~= "integer" or v[i] < -32768 or v[i] > 32767 then
+            return false
+        end
+    end
+    -- The relay checks wire bounds. Check against this game's actual
+    -- type table too, before writing anything the engine might spawn.
+    if not tbar.gearTypes then
+        local ids = { [0] = true }
+        for _, id in pairs(ENT_TYPE) do
+            if math.type(id) == "integer" and id > 0 and id <= 0xFFFFFFFF then
+                ids[id] = true
+            end
+        end
+        tbar.gearTypes = ids
+    end
+    for i = 1, 38 do
+        if (i == 1 or i == 3 or i > 8)
+            and (math.type(v[i]) ~= "integer" or not tbar.gearTypes[v[i]]) then
+            return false
+        end
+    end
+    return true
+end
+
+function tbar.readGear(inv)
+    local v = {}
+    for i, name in ipairs(tbar.gearFields) do
+        v[i] = inv[name]
+    end
+    local ups = inv.acquired_powerups
+    for i = 1, 30 do
+        v[8 + i] = ups[i]
+    end
+    if tbar.validGear(v) then
+        return v
+    end
+end
+
+function tbar.applyGear(inv, v, writeDifference)
+    -- The binding can differ across installations. Check the complete
+    -- local inventory first, even when the remote record is complete.
+    if not tbar.validGear(v) or not tbar.readGear(inv) then
+        return false
+    end
+    for i, name in ipairs(tbar.gearFields) do
+        writeDifference(inv, name, v[i])
+    end
+    local ups = inv.acquired_powerups
+    for i = 1, 30 do
+        writeDifference(ups, i, v[8 + i])
+    end
+    return true
+end
+
+function tbar.capture(state, p)
+    if state.screen_next ~= SCREEN.LEVEL then
+        return
+    end
+    p.w, p.l, p.t = state.world_next, state.level_next, state.theme_next
+    p.a, p.b = get_adventure_seed(false)
+    p.tt = Network.takesRunTime ~= nil and Network.takesRunTime() and math.tointeger(state.time_total) or nil
+    for i, slot in pairs(Network.coopSlots) do
+        if InputSync.isBuiltWith(slot) then
+            pcall(function()
+                local inv = state.items.player_inventory[i]
+                local v = { inv.health, inv.bombs, inv.ropes, inv.time_of_death }
+                if tbar.validKit(v) then
+                    p.kit = p.kit or {}
+                    p.kit[tostring(i)] = v
+                    local gear = Network.serverGear and tbar.readGear(inv)
+                    if gear then
+                        p.gear = p.gear or {}
+                        p.gear[tostring(i)] = gear
+                    end
+                end
+            end)
+        end
+    end
+end
+
+--- What this machine would load, for the relay to compare with the other games' (refv): the
+--- floor, its seed and what everybody carries there, as the simulation server decides them
+--- (`floor_go`), and with `o` the floor we come from. Taken on the first frame that wants to
+--- leave, which is the same one on every game, and kept: the hold overwrites where it leads.
+function tbar.look(state)
+    local v = { o = { state.world, state.level, state.theme } }
+    if state.screen_next ~= SCREEN.LEVEL then
+        v.n = state.screen_next -- the end of the game or the camp: nothing more to say
+        return v
+    end
+    if pcall(tbar.capture, state, v) and tbar.validTarget(v) then
+        return v
+    end
+end
+
+--- A test of all this in the game (TESTING.md test 5): with `mo_door.on` in its pack folder this
+--- game alone has something else at every door, each time another thing. The last of the six is a
+--- rock on the floor behind the door (module.oddFloor), which makes it another floor.
+function tbar.spoil(state)
+    local handle = not Network.isServer() and state.screen_next == SCREEN.LEVEL and io.open(PackPath("mo_door.on"), "r")
+    if not handle then
+        return
+    end
+    handle:close()
+    local mine = nil
+    for i, slot in pairs(Network.coopSlots) do
+        mine = slot == Network.slot and i or mine
+    end
+    tbar.spoiled = (tbar.spoiled or 0) % 6 + 1
+    local what = nil
+    pcall(function()
+        local inv, turn = state.items.player_inventory[mine], tbar.spoiled
+        if turn == 1 then
+            inv.bombs, inv.ropes = inv.bombs + 3, inv.ropes + 2
+            what = "3 bombs and 2 ropes more"
+        elseif turn == 2 then
+            inv.health = inv.health + 2
+            what = "2 more health"
+        elseif turn == 3 then
+            for n = 1, 30 do
+                if inv.acquired_powerups[n] == 0 then
+                    inv.acquired_powerups[n] = ENT_TYPE.ITEM_POWERUP_COMPASS
+                    what = "a compass"
+                    break
+                end
+            end
+        elseif turn == 5 and state.theme_next == state.theme and state.level_next < 4 then
+            state.level_next = state.level_next + 1
+            what = string.format("the way to %d-%d", state.world_next, state.level_next)
+        elseif turn == 6 then
+            tbar.rock = true
+            what = "a rock on the next floor"
+        else
+            local a, b = get_adventure_seed(false)
+            set_adventure_seed(a, b ~ 0xFFFF)
+            what = "another seed"
+        end
+    end)
+    if what ~= nil and DesyncLog ~= nil and DesyncLog.event ~= nil then
+        DesyncLog.event("PART (mo_door.on) at this door, on this game alone: %s", what)
+    end
+end
+
+--- ...and that rock, before the floor is measured (InputSync.sendWorldDigest).
+function module.oddFloor()
+    if not tbar.rock then
+        return
+    end
+    tbar.rock = nil
+    for i, slot in pairs(Network.coopSlots) do
+        local player = slot == Network.slot and get_player(i, false) or nil
+        if player ~= nil then
+            local x, y, layer = get_position(player.uid)
+            spawn_entity(ENT_TYPE.ITEM_ROCK, x, y, layer, 0, 0)
+        end
+    end
+end
+
+function module.onFloorGo(p, originSlot)
+    if not Network.serverFloors or tbar.plan ~= nil
+        or type(p) ~= "table" or p.e ~= Network.inputEpoch or p.e ~= tbar.epoch
+        or p.s ~= tbar.key or (p.skip ~= 1 and not tbar.validTarget(p)) then
+        return
+    end
+    if originSlot == 0 then
+        -- The relay's. A simulation server on its way back into the run goes along, and may
+        -- still be on the floor before this transition.
+        if not tbar.byRelay() or not (tbar.holding or Network.isServer()) then
+            return
+        end
+    elseif Network.isServer() or originSlot ~= Network.hostSlot() or InputSync.inRoster(originSlot)
+        or not tbar.holding or p.s ~= InputSync.position() then
+        return
+    end
+    -- A warp or a handoff can still supersede this door before PRE_UPDATE.
+    tbar.plan, tbar.from = p, originSlot
+end
+
+--- The simulation server's word on this door: where it leads, and with what.
+function tbar.word(state, count)
+    local p = { e = tbar.epoch, s = tbar.key, k = count, house = tbar.house }
+    if pcall(tbar.capture, state, p) and tbar.validTarget(p) then
+        return p
+    end
+    return { e = tbar.epoch, s = tbar.key, k = count, house = tbar.house, skip = 1 }
+end
+
+--- The simulation server's game, once everybody is done here. If somebody waits in the camp, it
+--- says where the door leads before it goes, and the relay says to all who comes in (`coming`).
+--- That has to be known here, too: they are in the next floor on every game, on this one as well.
+--- @return boolean # not known yet?
+function tbar.whoComes(state, count)
+    if Joins == nil or not Network.serverFloors or not Network.isServer() or not Network.isWorldHost() then
+        return false
+    end
+    if tbar.told == nil then
+        if not Joins.somebodyWaits() then
+            return false
+        end
+        local held = state.screen_next -- while we hold, it does not say where the door leads
+        state.screen_next = tbar.holding and tbar.wantNext or held
+        tbar.told = tbar.word(state, count)
+        state.screen_next = held
+        local p = { wj = 1 }
+        for name, value in pairs(tbar.told) do
+            p[name] = value
+        end
+        Network.sendEvent("floor_go", p)
+        Network.flushEvents()
+    end
+    return not Joins.said(tbar.key)
+end
+
+--- The run's time (`state.time_total`) as everybody has it from here on (dev139). It stands between two
+--- floors, so it is not the same here if our party was through the door of the last one some frames before
+--- the others' or after them. Until dev138 it stayed like that for the rest of the run. And everything that
+--- hosted mods roll and time goes by it (src/determinism.lua), so each floor from there on was another one
+--- on this game.
+function tbar.timeIs(state, total)
+    if DesyncLog ~= nil and DesyncLog.event ~= nil then
+        DesyncLog.event("the run's time is %d in this room, and was %d here: put right", total, state.time_total)
+    end
+    state.time_total = total
+    if Determinism ~= nil and Determinism.timeIs ~= nil then
+        Determinism.timeIs(total)
+    end
+end
+
+function tbar.apply(state, p)
+    if state.screen_next ~= SCREEN.LEVEL or p.skip == 1 then
+        return 0, 0
+    end
+    local changes, checked = 0, 0
+    local function match(obj, name, value)
+        if obj[name] ~= value then
+            obj[name] = value
+            changes = changes + 1
+        end
+    end
+    match(state, "world_next", p.w)
+    match(state, "level_next", p.l)
+    match(state, "theme_next", p.t)
+    local a, b = get_adventure_seed(false)
+    if a ~= p.a or b ~= p.b then
+        set_adventure_seed(p.a, p.b)
+        changes = changes + 1
+    end
+    if p.tt ~= nil and p.tt ~= state.time_total then
+        tbar.timeIs(state, p.tt)
+        changes = changes + 1
+    end
+    module.doorSeedOrdinal = levelOrdinal
+    -- Only the transferred inventory. Money has its own live tally, and
+    -- applying a resync snapshot again at generation would undo revivals.
+    -- Of somebody who has left here, too: the next floor is still built with them.
+    for i in pairs(Network.coopSlots) do
+        local v = p.kit and p.kit[tostring(i)]
+        if tbar.validKit(v) then
+            local inv = state.items.player_inventory[i]
+            match(inv, "health", v[1])
+            match(inv, "bombs", v[2])
+            match(inv, "ropes", v[3])
+            match(inv, "time_of_death", v[4])
+            if Network.serverGear and type(p.gear) == "table" and p.gear[tostring(i)] then
+                local ok, complete = pcall(tbar.applyGear, inv, p.gear[tostring(i)], match)
+                if ok and complete then checked = checked + 1 end
+            end
+        end
+    end
+    return changes, checked
+end
+
+--- What the relay says of this door, where this game had it otherwise. The relay goes by what
+--- every game said on the first frame that wanted to leave (tbar.look). So a count is put right
+--- by the difference to what we said, and what the transition did to it since stays. What we
+--- had like the room is not written to.
+--- @return string[] # what was changed, in words
+function tbar.settle(state, p)
+    local ours, said = tbar.view, {}
+    if ours == nil or ours.n ~= nil or p.skip == 1 or state.screen_next ~= SCREEN.LEVEL then
+        return said
+    end
+    module.doorSeedOrdinal = levelOrdinal
+    if ours.w ~= p.w or ours.l ~= p.l or ours.t ~= p.t then
+        state.world_next, state.level_next, state.theme_next = p.w, p.l, p.t
+        said[#said + 1] = string.format("to %d-%d theme %d, not %d-%d theme %d", p.w, p.l, p.t, ours.w, ours.l, ours.t)
+    end
+    if ours.a ~= p.a or ours.b ~= p.b then
+        set_adventure_seed(p.a, p.b)
+        said[#said + 1] = "the seed"
+    end
+    if ours.tt ~= nil and p.tt ~= nil and ours.tt ~= p.tt then
+        tbar.timeIs(state, math.max(0, state.time_total + p.tt - ours.tt))
+        said[#said + 1] = string.format("the run's time %d -> %d", ours.tt, p.tt)
+    end
+    for i in pairs(Network.coopSlots) do -- who has left here, too (tbar.apply)
+        local key = tostring(i)
+        local inv = state.items.player_inventory[i]
+        local right, had = p.kit and p.kit[key], ours.kit and ours.kit[key]
+        if had ~= nil and tbar.validKit(right) then
+            for n, name in ipairs({ "health", "bombs", "ropes" }) do
+                if right[n] ~= had[n] then
+                    local now = inv[name]
+                    local least = n == 1 and right[n] > 0 and 1 or 0
+                    inv[name] = right[n] == 0 and 0 or math.max(least, math.min(255, now + right[n] - had[n]))
+                    said[#said + 1] = string.format("p%d %s %d -> %d", i, name, now, inv[name])
+                end
+            end
+            if right[4] ~= had[4] then
+                inv.time_of_death = right[4]
+                said[#said + 1] = string.format("p%d time of death %d", i, right[4])
+            end
+        end
+        local gear, other = p.gear and p.gear[key], false
+        had = ours.gear and ours.gear[key]
+        for n = 1, had ~= nil and type(gear) == "table" and Network.serverGear and 38 or 0 do
+            other = other or gear[n] ~= had[n]
+        end
+        if other then
+            -- what was right stays as the transition has left it since. A thing and what is
+            -- said about it (its health, a curse on it) go together: 1 and 2 held, 3 and 4 ridden
+            local want, now, fields = {}, tbar.readGear(inv), 0
+            for n = 1, now ~= nil and 38 or 0 do
+                local pair = n <= 4 and (n % 2 == 1 and n + 1 or n - 1) or n
+                want[n] = now[n]
+                if gear[n] ~= had[n] or gear[pair] ~= had[pair] then
+                    want[n] = gear[n]
+                end
+            end
+            local ok, done = pcall(tbar.applyGear, inv, want, function(obj, name, value)
+                if obj[name] ~= value then
+                    obj[name] = value
+                    fields = fields + 1
+                end
+            end)
+            said[#said + 1] = string.format("p%d %s", i, ok and done and fields .. " thing(s) carried or worn"
+                or "gear NOT: " .. tostring(done))
+        end
+    end
+    return said
+end
+
+function tbar.release(state, count)
+    local p = tbar.plan
+    local result
+    if p and tbar.from == 0 then
+        local ok, said = pcall(tbar.settle, state, p)
+        result = "from the relay, " .. (ok and "changes=" .. #said or "failed " .. tostring(said))
+        if ok and #said > 0 then
+            result = result .. ": " .. table.concat(said, "; ")
+        end
+    elseif tbar.told ~= nil and Network.isServer() and Network.isWorldHost() then
+        -- it is what the players go by, and a moment has passed since
+        p = tbar.told
+        local ok, changed = pcall(tbar.apply, state, p)
+        result = "sent before, " .. (ok and "changes=" .. tostring(changed) or "failed " .. tostring(changed))
+    elseif Network.isServer() and Network.isWorldHost() then
+        p = tbar.word(state, count)
+        Network.sendEvent("floor_go", p)
+        Network.flushEvents() -- the server's own load can block the next GUI tick
+        result = "sent"
+    elseif p and not InputSync.inRoster(Network.hostSlot()) then
+        local ok, changed, checked = pcall(tbar.apply, state, p)
+        result = ok and ("applied changes=" .. tostring(changed)) or ("failed " .. tostring(changed))
+        if ok and Network.serverGear then
+            result = result .. " gear=" .. tostring(checked)
+        end
+    else
+        -- a player has taken over, or is alone. Then it is their own floors from here on.
+        if House ~= nil and InputSync.activePlayers() == 1 then
+            House.take(House.own())
+        end
+        return
+    end
+    if House ~= nil then
+        House.take(p.house)
+    end
+    if DesyncLog ~= nil then
+        DesyncLog.event("floor_go epoch=%d screen=%d %s %s", p.e, p.s,
+            p.skip == 1 and "release only" or string.format("%d-%d theme=%d", p.w, p.l, p.t), result)
+    end
 end
 
 --- Called from inputSync's PRE_UPDATE, beside suppressMenuScreens and for the same
@@ -3955,11 +4419,18 @@ function module.holdTransitionExit()
     if state.screen ~= SCREEN.TRANSITION then
         return
     end
-    local key = math.floor(state.level_count or 0)
-    if tbar.key ~= key then
+    local count = math.floor(state.level_count or 0)
+    local key = Network.serverFloors and InputSync.position() or count
+    if Network.serverFloors and tbar.epoch == Network.inputEpoch and (tbar.key or key) > key then
+        -- This transition is on the screen, but the gate still counts the floor before it.
+        -- Others are done here already and said so: that is not to be forgotten now. A
+        -- player who is through the door does not say it again (dev125).
+        return
+    end
+    if tbar.key ~= key or tbar.epoch ~= Network.inputEpoch then
         tbarReset(key)
     end
-    if tbar.gaveUp then
+    if tbar.gaveUp or tbar.released then
         return -- already stopped waiting for this transition; never re-hold it
     end
     -- `and not tbar.holding` is load-bearing. The hold at the bottom sets
@@ -3984,7 +4455,7 @@ function module.holdTransitionExit()
     -- the door's (tbar.wantNext) would cancel it. No "ready" is sent: a machine
     -- still holding here leaves when ITS warp arrives, not through its door ahead of
     -- it, which would build the floor twice.
-    if get_ms() < suppressWarpUntil then
+    if module.warpIsUnderWay() or get_ms() < suppressWarpUntil then
         if tbar.holding then
             tbar.holding = false
             if DesyncLog ~= nil then
@@ -3999,14 +4470,27 @@ function module.holdTransitionExit()
     -- We are trying to leave, so we are done with this transition. Say so, and
     -- count ourselves: our own events never come back to us.
     tbar.ready[math.floor(Network.slot or 0)] = true
+    if Network.refereed and Network.serverFloors and tbar.view == nil and not tbar.holding
+        and (not Network.isServer() or tbar.byRelay()) then
+        tbar.spoil(state)
+        tbar.view = tbar.look(state)
+    end
     local now = get_ms()
-    if tbar.sentMs == nil or now - tbar.sentMs > tbar.RESEND_MS then
+    if tbar.plan == nil and (tbar.sentMs == nil or now - tbar.sentMs > tbar.RESEND_MS) then
+        tbar.asks = tbar.asks or tbar.sentMs == nil and Joins ~= nil and Joins.somebodyWaits()
+            and InputSync.activePlayers() == 1
         tbar.sentMs = now
-        Network.sendEvent("tready", { k = key })
+        if not Network.serverFloors then
+            Network.sendEvent("tready", { k = count })
+        elseif not Network.isServer() then
+            Network.sendEvent("tready", { k = count, e = tbar.epoch, s = key, v = tbar.view, w = tbar.asks and 1 or nil,
+                house = House ~= nil and House.own() or nil })
+            Network.flushEvents()
+        end
     end
 
     local letGo, why = false, nil
-    if tbarEveryoneReady() then
+    if tbarEveryoneReady() and not tbar.whoComes(state, count) then
         letGo = true
         why = "released after %d ms -- everyone is done with transition %d"
     elseif tbar.holding and now - tbar.heldMs > tbar.HOLD_MAX_MS then
@@ -4038,6 +4522,11 @@ function module.holdTransitionExit()
                 DesyncLog.event("transition hold: " .. why, now - tbar.heldMs, key)
             end
         end
+        if Network.serverFloors and not tbar.gaveUp then
+            tbar.released = true
+            tbar.release(state, count)
+        end
+        module.noteGoing(state)
         return
     end
 
@@ -4079,16 +4568,17 @@ function module.suppressMenuScreens()
     end
     local state = get_local_state()
     local screen = state.screen
-    if screen ~= SCREEN.LEVEL and screen ~= SCREEN.TRANSITION then
+    if screen ~= SCREEN.LEVEL and screen ~= SCREEN.TRANSITION or not MENU_SCREENS[state.screen_next] then
         return
     end
-    if not MENU_SCREENS[state.screen_next] then
-        lastGoodScreenNext = state.screen_next
-        return
-    end
+    -- What was going on before goes on. Until dev135 somebody who chose the options just as the party
+    -- went through the door stayed behind, and so did whoever chose them as a new run began.
     pcall(function()
-        state.screen_next = lastGoodScreenNext or screen
-        state.loading = FADE.NONE
+        if module.loadIsOurs() then
+            module.keepOurWay(state)
+        else
+            module.unpress(state)
+        end
     end)
     -- tell the player why, at most once every 5s so a held button can't spam it
     if get_ms() - menuScreenNoticeMs > 5000 then
@@ -4155,8 +4645,15 @@ local function interceptInstantRestart()
         -- stamped only by pollMoWarp, so it means OUR warp and nothing else.
         local toCamp = false
         pcall(function() toCamp = state.theme_next == THEME.BASE_CAMP end)
-        if toCamp and get_ms() < campWarpUntil then
+        if toCamp and (get_ms() < campWarpUntil or not Network.isInRun() and module.warpIsUnderWay()) then
             return -- our own post-wipe return to camp: let it through
+        end
+        -- The run is there already, somebody else was faster or they have pressed it twice. Until dev132 this game asked for
+        -- another one and stayed here until that came, some seconds later: the others had to begin anew.
+        local onOurWay = module.onOurWay()
+        if onOurWay and pendingMoWarp == nil then
+            module.warpGoesOn(state)
+            return
         end
         -- ANY player's press restarts the party here, with no vote. Voting cannot
         -- work on this screen by construction: a party wipe ends the run, so
@@ -4172,7 +4669,9 @@ local function interceptInstantRestart()
         -- playing. After a wipe there is no run left to protect, so consensus is
         -- meaningless and a single press is the behaviour players expect. The
         -- server coalesces simultaneous requests into one run_start.
-        hostBeginRestart() -- ask the server for a synchronized restart
+        if not onOurWay then
+            hostBeginRestart() -- ask the server for a synchronized restart
+        end
         -- Suppress the LOCAL quick-restart reload on EVERY machine, the host
         -- included, and drive the restart for everyone through the one run_start
         -- path so all machines regenerate 1-1 on the SAME agreed seed. Previously
@@ -4187,8 +4686,14 @@ local function interceptInstantRestart()
         end)
         return true
     end
-    if get_ms() < suppressWarpUntil then
-        return -- our own warp raised the flag
+    if module.warpIsUnderWay() or get_ms() < suppressWarpUntil then
+        -- Our own warp raised the flag. Or it did not, and this is a press while the screen was
+        -- fading out for it: then the warp still goes where it was to go.
+        local own = module.ownWarp
+        if own ~= nil and not own.through and not own.raised then
+            module.warpGoesOn(state)
+        end
+        return
     end
     -- Restart pressed while still in the session but NO LONGER in a run. After a
     -- party wipe onDeath ends the run, and from then on NO branch claimed a
@@ -4227,17 +4732,18 @@ local function interceptInstantRestart()
         -- this backup then declined to fire on the exact restarts that most needed
         -- it. Pressing restart while PLAYING is the trigger; where the game wanted
         -- to send us afterwards is irrelevant, because we are cancelling it.
+        local leaving = false
         pcall(function()
             state.quest_flags = state.quest_flags & ~QUEST_RESET
-            state.screen_next = state.screen
-            state.world_next = state.world
-            state.level_next = state.level
-            state.theme_next = state.theme
+            leaving = module.unpress(state)
         end)
         restartSuppressUntil = get_ms() + 500
         if not restartVoted then
             restartVoted = true
             castRestartVote()
+        end
+        if leaving then
+            return -- the party is leaving this screen, and this load is where it goes
         end
         return true
     end
@@ -4258,19 +4764,64 @@ local function interceptInstantRestart()
     end
 end
 
---- Resend a pending restart request until the server's run_start answers it.
+--- The relay restarts nothing for somebody who is out of the run that is on, and in the camp of a private
+--- room only for the host. Until dev131 nothing was to be seen of that answer: who stood on the death screen
+--- stayed there, and the third press in the camp began a run of that game's own.
+--- @return boolean # whether our request came to nothing
+local function restartRefused()
+    if Network.lastErrorCode ~= "not_host" or Network.isInRun() then
+        return false
+    end
+    restartNonce, awaitingRestartUntil, lobbyRestartAttempts = nil, 0, 0
+    if not Network.roomStarted then
+        toast("Only the host can start the run!")
+        return true
+    end
+    module.tellRunIsOn()
+    return true
+end
+
+--- Resend a pending restart request until the server's run_start answers it. The time for an answer begins as soon as there can be one:
+--- not before everybody has the progress in the mods, somebody who comes meanwhile too, nor before the run that was is over on the others'
+--- games. Until dev132 it had run out by then if a game was closed as the death screen came, and nobody was told.
 local function pollRestartResend()
-    if restartNonce == nil then
+    if restartNonce == nil or restartRefused() then
+        return
+    elseif not Network.isActive() then
+        -- It was for the room that we have left. Or our line is gone, and nobody knows of it: the next press is a new one, as soon as we are back.
+        restartNonce, awaitingRestartUntil, lobbyRestartAttempts = nil, 0, 0
         return
     end
     local now = get_ms()
+    local asks = now - restartResendMs >= 1500
+    local waits = asks and not module.everybodyHasIt()
+    if waits or Network.roomStarted ~= false and Network.endAnswer() == "wait" then
+        awaitingRestartUntil = now + 10000
+    end
     if now >= awaitingRestartUntil then
         restartNonce = nil -- unanswered for 10s: give up
+        toast("The server does not answer")
+    elseif asks and not waits then
+        restartResendMs = now
+        if module.restartFrom == "level" and module.screenClass(false) == "death" then
+            module.restartFrom = "death" -- a vote that passed as the death screen came: that is where we are now
+        end
+        Network.requestRestart(restartNonce, module.restartFrom)
+    end
+end
+
+--- The others have begun this run without something that the room's host, which is us, has reached in the mods while the start was on its way. So it
+--- begins once more (src/saveShare.lua), as soon as everybody is on its first floor: we are past the frames that need nobody's input.
+function module.pollOnceMore()
+    local state = get_local_state()
+    if SaveShare == nil or not runActive or not Network.isInRun() or restartNonce ~= nil or state.screen ~= SCREEN.LEVEL
+        or state.loading ~= FADE.NONE then
         return
     end
-    if now - restartResendMs >= 1500 then
-        restartResendMs = now
-        Network.requestRestart(restartNonce)
+    local _, offset = InputSync.position()
+    if offset > InputSync.inputDelay() + 2 and SafeCall("saveShare:onceMore", SaveShare.onceMore) then
+        toast("You have just reached something new in the mods. The run begins once more, with it")
+        hostBeginRestart()
     end
 end
 
@@ -4308,6 +4859,13 @@ local function hookMainDoor(door)
     end)
 end
 
+--- May this game ask the relay for a run? Everybody has to have the progress in the mods that it is played on first (src/saveShare.lua).
+--- To be asked every frame until it is so.
+--- @return boolean
+function module.everybodyHasIt()
+    return SaveShare == nil or SafeCall("saveShare:mayStart", SaveShare.mayStart) ~= false
+end
+
 --- PUBLIC lobby only: the host starts the run automatically once every player
 --- is ready. Retried on a throttle so a dropped start datagram still lands, and
 --- harmless once running (the server ignores a start on an already-started room)
@@ -4328,7 +4886,7 @@ local function pollAutoStart()
     if not everyoneReady() or not everyoneSameDest() then
         return
     end
-    if get_ms() - lastAutoStartMs < 1000 then
+    if get_ms() - lastAutoStartMs < 1000 or not module.everybodyHasIt() then
         return
     end
     lastAutoStartMs = get_ms()
@@ -4394,8 +4952,12 @@ local function pollCampDoor()
                         or "main exit")
             end
             table.sort(seen)
-            pcall(DesyncLog.earlyEvent, "camp doors hooked: %s",
-                table.concat(seen, ", "))
+            -- ...and how far the game's prologue is in the save that is in force here (up to 4, see `prologueEnds` in src/saveShare.lua). It
+            -- was reported twice that a camp began with the first time, and no log said by what.
+            local prologue = nil
+            pcall(function() prologue = savegame.tutorial_state end)
+            pcall(DesyncLog.earlyEvent, "camp doors hooked: %s | prologue at %s of 4",
+                table.concat(seen, ", "), tostring(prologue))
         end
     end
 end
@@ -4445,6 +5007,7 @@ local function pollReadyDoor()
     local pressing = atDoor and slot ~= nil
         and (slot.buttons_gameplay & INPUT_DOOR) ~= 0
     if pressing and not doorReadyHeld then
+        module.withoutUsMs = 0 -- (if a run is on without us, they read it here: pollRunWithoutUs)
         if Network.isPublicRoom() then
             -- pressing the door you are already readied at un-readies you;
             -- pressing a DIFFERENT one moves your vote to that door in one press
@@ -4455,9 +5018,15 @@ local function pollReadyDoor()
                 myReady = true
                 myReadyDest = atDest
             end
+            sentReady = true -- (or announceLobbyReady takes it back, once it is known that the run is over)
             Network.setReady(myReady, myPickedChar, myReadyDest)
-            toast(myReady and "Ready! The run starts once everyone is ready"
-                or "Not ready — walk through the door again when you're set")
+            toast(not myReady and "Not ready — walk through the door again when you're set"
+                or not Network.roomStarted and "Ready! The run starts once everyone is ready"
+                or type(Network.roomJoins) == "table" and "Ready! You come in at the run's next door"
+                or "Ready! A run is on, and you're in the next one")
+        elseif Network.roomStarted then
+            -- (the relay starts nothing then, and does not say so)
+            toast(module.runIsOn())
         elseif not Network.isHost() then
             toast("Only the host can start the run!")
         elseif not everyoneReady() then
@@ -4467,10 +5036,44 @@ local function pollReadyDoor()
             toast("Starting the run!")
             -- private lobby: the host's door decides where the run begins
             myReadyDest = atDest
-            Network.requestStart(myReadyDest)
+            module.startAsked = {}
+            module.pollStartResend()
         end
     end
     doorReadyHeld = pressing
+end
+
+--- Ask for the start, and again until the run is there (dev131). It was one datagram, and when it
+--- was lost the door stayed dead until the host had been out of the camp and back.
+module.startAsked = nil -- { sinceMs, sentMs }: of the first request and of the last. Empty until there was one
+function module.pollStartResend()
+    local asked = module.startAsked
+    if asked == nil then
+        return
+    end
+    local now, refused = get_ms(), Network.lastErrorCode
+    if Network.phase ~= Network.PHASE.LOBBY then
+        startRequested = false -- the run is there. Or our line is gone, and the door is there for another press as soon as we are back
+    end
+    if not startRequested then
+        module.startAsked = nil
+    elseif asked.sentMs == nil then
+        if module.everybodyHasIt() then
+            asked.sinceMs, asked.sentMs = now, now
+            Network.requestStart(myReadyDest)
+        end
+    elseif refused == "not_all_ready" or refused == "not_host" or now - asked.sinceMs > 10000 then
+        module.startAsked, startRequested = nil, false -- the door is there for another press
+        toast(refused == "not_all_ready" and "Waiting for everyone to pick a character..."
+            or refused == "not_host" and "Only the host can start the run!" or "The server does not answer")
+    elseif now - asked.sentMs >= 1000 and not Network.simHold then
+        if module.everybodyHasIt() then
+            asked.sentMs = now
+            Network.requestStart(myReadyDest)
+        else
+            asked.sinceMs = now -- (as in pollRestartResend)
+        end
+    end
 end
 
 --- After connecting, run the game's own play flow (character select, then
@@ -4480,9 +5083,11 @@ local playFlowReadyMs = nil -- menu clean and settled since (get_ms)
 --- Catch the case a screen change cannot: we are in the camp AND in a lobby, but
 --- readiness was never announced because the two became true in the wrong order
 --- (see announceLobbyReady). Cheap: three field reads, and it latches on sentReady
---- the moment it succeeds.
+--- the moment it succeeds. (Not while it is open whether the run we died in goes on: it cannot
+--- succeed then, and the doors were made new on every frame. So a button that was held counted
+--- as another press each time, until dev133.)
 local function pollLobbyReady()
-    if Network.phase ~= Network.PHASE.LOBBY or sentReady then
+    if Network.phase ~= Network.PHASE.LOBBY or sentReady or decideLeaveAtMs ~= nil then
         return
     end
     local screen = nil
@@ -4506,6 +5111,30 @@ local function pollPlayFlow()
         return
     end
     local state = get_local_state()
+    if Network.isServer() then
+        -- A simulation server has nobody to pick a character or press through a
+        -- death screen. Between runs it goes to the camp -- from the main menu at
+        -- boot, from a floor it stepped out on -- where every player's game waits
+        -- for a run started from the door. Except from the death screen its party's
+        -- wipe left it on, along with the players': the lobby host may Quick-Restart
+        -- from theirs, and a run has to start from the same screen on every machine
+        -- (module.screenClass). Room MQWI's server went on to the camp while the
+        -- players restarted, and built 1-2 differently. It stays there until the
+        -- host has gone to the camp (module.serverStaysOnDeath).
+        if state.loading ~= FADE.NONE or state.screen == SCREEN.CAMP
+            or (state.screen == SCREEN.DEATH and module.serverStaysOnDeath()) then
+            playFlowReadyMs = nil
+            return
+        end
+        playFlowReadyMs = playFlowReadyMs or get_ms()
+        if get_ms() - playFlowReadyMs < 1000 then
+            return
+        end
+        playFlowReadyMs = nil
+        launchedPlayFlow = true
+        moWarp(1, 1, THEME.BASE_CAMP)
+        return
+    end
     -- Launch the play flow ONLY from the main menu, never the TITLE screen.
     -- Reaching the title means the player exited (handled in onScreenChange by a
     -- full leave); launching character select there re-used the old session's
@@ -4562,7 +5191,8 @@ end
 --- screen (state.journal_ui vs state.screen_character_select), and is only ever
 --- legitimately shown IN a run (LEVEL pause), in the camp lobby, or on the death
 --- screen. Anywhere else in a networked session — the character select, the menu
---- during the play flow — it's the stray book and must not show.
+--- during the play flow — it's the stray book and must not show. (On a transition a mod can have opened
+--- one of its own, which somebody reads. Until dev135 that was gone at once.)
 --- @return boolean
 local function journalShouldBeHidden()
     if not Network.isActive() then
@@ -4572,6 +5202,7 @@ local function journalShouldBeHidden()
     return screen ~= SCREEN.LEVEL
         and screen ~= SCREEN.CAMP
         and screen ~= SCREEN.DEATH
+        and not (screen == SCREEN.TRANSITION and InputSync.modsBook())
 end
 
 --- Force the stray journal shut (belt: state/opacity) — the render is also
@@ -4645,14 +5276,11 @@ end
 
 -- -------------------------------------------------------------- leaving
 
---- @param handoff boolean? # true = leave the room but keep it open for the
----   players still in the run (End Adventure); the server hands the host role on
----   instead of closing a private room. Default (nil/false) closes a private
----   room when its host backs out, as before.
-local function leaveRun(handoff)
+--- Out of the run and the room. Both go on for whoever is left in them.
+local function leaveRun()
     clearRunState("leaveRun")
     InputSync.endSession()
-    Network.leave(handoff)
+    Network.leave()
 end
 
 --- End MY adventure mid-run: leave the run back to the lobby WITHOUT leaving the
@@ -4663,10 +5291,15 @@ end
 --- so this can't desync — it reuses the proven disconnect/markGone path.
 --- @param notice string|false|nil # toast to show; false = stay silent (the
 ---   caller will toast once it knows the outcome — see onDeath/pollGiveUpLeave)
-local function endMyAdventure(notice)
+--- @param died boolean? # everybody did, on this game: the relay is told when, to compare
+local function endMyAdventure(notice, died)
+    local s, f = nil, nil
+    if died then
+        s, f = InputSync.position()
+    end
     clearRunState("endMyAdventure (ON.DEATH / End Adventure)")
     InputSync.endSession()
-    Network.endMyRun()
+    Network.endMyRun(s, f)
     if notice ~= false then
         toast(notice or "You ended your adventure — back to the lobby (others play on)")
     end
@@ -4674,31 +5307,45 @@ end
 
 --- @param payload { slot: integer, name: string, last: { s: integer, f: integer, i: integer[] }? }
 local function onPlayerLeft(payload)
+    local slot = math.floor(tonumber(payload.slot) or 0)
+    if payload.why ~= nil and slot == Network.slot then
+        -- we were let into a run, and it did not work out: we may not even be in it yet
+        Joins.out(payload.why, payload.more)
+        return
+    end
     if not Network.isInRun() then
         return
     end
-    local slot = math.floor(tonumber(payload.slot) or 0)
-    toast(string.format("%s left — their spelunker is idling", tostring(payload.name)))
+    local coming = Joins ~= nil and Joins.leftAgain(slot, payload.last)
+    if payload.why ~= nil then
+        toast(string.format("%s could not come in this time", tostring(payload.name)))
+    elseif InputSync.inRoster ~= nil and not InputSync.inRoster(slot) and not coming then
+        -- the simulation server: it has no spelunker, and the run goes on without it
+        toast("The server left — playing on without it")
+    else
+        toast(string.format("%s left — their spelunker is idling", tostring(payload.name)))
+    end
     -- payload.last is the server's final relayed input from the leaver: it lets
     -- every surviving machine converge on identical inputs for this slot before
-    -- standing them still, so the departure can't fork the simulations.
-    InputSync.markGone(slot, payload.last)
+    -- standing them still, so the departure can't fork the simulations. (Who is
+    -- only on the way in is marked when this game lets them in: Joins.letIn.)
+    if not coming then
+        InputSync.markGone(slot, payload.last)
+    end
     -- The WORLD HOST left: hand the role to the lowest slot still playing.
     --
     -- runHostSlot is chosen once, at run start, and used to be left there for the
     -- rest of the run. When the player holding it departed, every remaining
     -- machine kept pointing at a slot that was no longer in the game, so
     -- isWorldHost() was false EVERYWHERE. Nothing that only the world host does
-    -- got done: the authoritative world/seed stopped being published, and -- the
-    -- reported symptom -- pollJoinAtTransition returned at its first line, so a
-    -- late joiner was never folded in. A rejoin therefore worked when a non-host
-    -- had left (the host was still there to pull them in) and hung forever when
-    -- the HOST had left, with the returning player sat in the lobby.
+    -- got done: the authoritative world/seed stopped being published, and nobody
+    -- brought a player back in.
     --
     -- Deterministic on every machine: player_left is an ordered reliable event and
-    -- the roster it is computed from is identical everywhere.
+    -- the roster it is computed from is identical everywhere. With who is on the way
+    -- in, though not every game has let them in yet: the relay counts them, too.
     if slot == Network.runHostSlot then
-        local promoted = InputSync.lowestActiveSlot()
+        local promoted = Joins.lowest(InputSync.lowestActiveSlot())
         if promoted ~= nil then
             Network.runHostSlot = promoted
             if DesyncLog ~= nil then
@@ -4719,8 +5366,257 @@ local function endRunToLobby()
     toast("Run over — pick your character for the next one!")
 end
 
+-- -------------------------------------------------- the server stepping out
+--
+-- A simulation server that can no longer be the run's reference steps out of the run
+-- rather than hold the role (dev88): its world went its own way (every player agrees
+-- and it does not -- InputSync's floorMinority, judgeServerPositions and the hosted
+-- mods' state), its own party died where nobody else's did, or it is stuck on inputs
+-- that never came. Room EVVR's server did neither: stuck on 1-3 it stayed world host
+-- while the players played on to 3-4 unchecked, and in the next run, its party dead in
+-- a world that was no longer the players', it left its own room (pollGiveUpLeave).
+-- Stepping out keeps the room: the relay hands a player the world host's role and
+-- tells everyone (`sim_out`), and the server waits in the camp for the next run.
+module.simRun = { out = false }
+
+--- Step out now: resign, and stop being the world host at once, so nothing more is
+--- published as the run's reference. The run itself ends here on the next GUI frame
+--- (pollServerStepOut), not now: this can be reached from inside the lockstep gate's
+--- update (a floor fingerprint is judged as the floor engages), and the session is
+--- not to be torn down under it.
+--- @param why string
+--- @param builtApart boolean? # its floor or its hosted mods' run differed from the start
+function module.serverStepOut(why, builtApart)
+    if not Network.isServer() or module.simRun.out or Network.roomStarted == false then
+        return -- not a server, already out, or the run is over anyway
+    end
+    if ServerReturn ~= nil and ServerReturn.onTrial() then
+        -- nobody's reference yet (src/serverReturn.lua): the relay hears it with where we
+        -- are, and the players nothing
+        ServerReturn.fail(why, builtApart)
+        module.simRun = { out = true, why = tostring(why), confirmed = true, endPending = true,
+            sentMs = 0, untilMs = 0 }
+        Network.runHostSlot = 0
+        return
+    end
+    module.simRun = { out = true, why = tostring(why), confirmed = false, endPending = true,
+        sentMs = get_ms(), untilMs = get_ms() + 15000 }
+    errorf("simulation server: stepping out of this run -- %s", tostring(why))
+    Network.runHostSlot = 0 -- isWorldHost() is false from here; sim_out names the new one
+    Network.resign(tostring(why))
+end
+
+--- The run ends here a frame after stepping out (see serverStepOut); and the resign is
+--- a plain datagram, so it is said again until the relay's sim_out comes back.
+function module.pollServerStepOut()
+    local out = module.simRun
+    if not out.out or not Network.isServer() then
+        return
+    end
+    if out.endPending then
+        out.endPending = false
+        if runActive or Network.isInRun() then
+            clearRunState("stepped out of the run: " .. tostring(out.why))
+            InputSync.endSession()
+            Network.phase = Network.PHASE.LOBBY
+            Network.playerNames = {}
+        end
+        toast("Stepped out of this run: " .. tostring(out.why))
+    end
+    if out.confirmed then
+        return
+    end
+    local now = get_ms()
+    if now > out.untilMs then
+        out.confirmed = true -- unanswered: the room has likely moved on without us
+        return
+    end
+    if now - out.sentMs >= 1000 then
+        out.sentMs = now
+        Network.resign(out.why)
+    end
+end
+
+--- Everyone: the simulation server stepped out of the run (the relay's `sim_out`).
+--- The world host's role goes to the player the relay named -- the lowest still in
+--- the run, which every machine computes alike -- and the run goes on.
+--- @param payload { slot: integer, name: string, why: string, host: integer }
+function module.onSimOut(payload)
+    if type(payload) ~= "table" then
+        return
+    end
+    local slot = math.tointeger(tonumber(payload.slot)) or -1
+    if Network.isServer() and slot == Network.slot then
+        if not module.simRun.out then
+            -- The relay put us out (dev116): this game said nothing for so long, with
+            -- every player's running, that a player hosts the run now. It ends here on
+            -- the next GUI frame, as when we step out ourselves.
+            module.simRun = { out = true, why = tostring(payload.why), endPending = true,
+                sentMs = 0, untilMs = 0 }
+            errorf("simulation server: put out of this run -- %s", tostring(payload.why))
+            Network.runHostSlot = 0
+        end
+        module.simRun.confirmed = true
+        return
+    end
+    if not Network.isInRun() then
+        return
+    end
+    if slot == Network.runHostSlot then
+        local named = math.tointeger(tonumber(payload.host))
+        local promoted = named ~= nil and named ~= slot and named
+            or Joins.lowest(InputSync.lowestActiveSlot())
+        if promoted ~= nil then
+            Network.runHostSlot = promoted
+        end
+        if DesyncLog ~= nil then
+            DesyncLog.event("world host: the simulation server (slot %d) stepped out -- %s"
+                .. " -> slot %s", slot, tostring(payload.why), tostring(promoted))
+        end
+    end
+    toast("The server stepped out of this run — playing on without it")
+end
+
+-- ------------------------------------------------ the server's way into a run (dev89)
+--
+-- Room MQWI (dev88). The party wiped at 2-1 and the players Quick-Restarted from
+-- their death screens. The server's party had died too, on the same frame, and its
+-- game went on from its death screen to the camp (the old pollPlayFlow), so it came
+-- into the next run from the camp: 1-1 matched, 1-2 did not -- same seed, same
+-- inputs, but Spelunky 2.5 decides a floor partly from where the game has been --
+-- and it stepped out, which the players saw as the server leaving. The extra camp
+-- load was also the "server a second behind" after the restart.
+--
+-- So between runs the server stays on its death screen while the party may restart
+-- from theirs, and follows the lobby host to the camp; it tells the relay where it
+-- is (`at`); and a run start names the players' screen (`from`), which the relay
+-- waits for the server to reach -- or starts without it.
+
+--- Simulation server, on a fresh run_start: is this run not ours? When the relay
+--- names a player as its host it left us out (we were not on the players' screen,
+--- or did not get there in time). When it names us, check the screen ourselves
+--- before warping anywhere: the relay went by what we last told it.
+--- @param payload table
+--- @return boolean # true: we stay out of this run
+function module.serverSitsOut(payload)
+    local host = math.tointeger(tonumber(payload.host))
+    if host ~= nil and host ~= Network.slot then
+        if runActive or Network.isInRun() then
+            -- still in the run the players left (the relay ended it first: run_over)
+            clearRunState("sitting the next run out")
+            InputSync.endSession()
+            Network.phase = Network.PHASE.LOBBY
+            Network.playerNames = {}
+        end
+        module.simRun = { out = true, why = "not on the screen the run started from",
+            confirmed = true, endPending = false, sentMs = 0, untilMs = 0 }
+        Network.runHostSlot = host
+        Network.roomStarted = true
+        if DesyncLog ~= nil then
+            pcall(DesyncLog.earlyEvent, "run_start without us: the players started it from the %s,"
+                .. " and this game is at the %s -- waiting in the camp for the next run",
+                tostring(payload.from), module.screenClass(true))
+        end
+        toast("Sitting this run out: the players started it from another screen")
+        return true
+    end
+    local from = payload.from
+    if from == nil then
+        return false -- an older relay: nothing to compare
+    end
+    local mine = module.screenClass(true)
+    if mine == from then
+        return false
+    end
+    -- The relay thought we were there and we are not. Taking the run anyway is what
+    -- room MQWI did: a world built differently from everyone's. Step out of it before
+    -- it begins; the relay hands a player the world host's role.
+    Network.roomStarted = true
+    module.simRun = { out = false }
+    module.serverStepOut(string.format("the run started from the %s, and this game was at the %s",
+        tostring(from), mine))
+    return true
+end
+
+--- Simulation server, on its death screen between runs: stay on it? While the run
+--- that ended was the players' too (we neither stepped out of it nor sat it out),
+--- and the party's lobby host -- who starts the next run, a Quick Restart from this
+--- same screen or the camp door -- has not gone to the camp. A reopened private room
+--- has a player ready only once they are in the camp (announceLobbyReady; the relay
+--- clears readiness from before the run), so the host being ready says it. With no
+--- players left nobody restarts from here: the camp is where the next ones arrive.
+--- @return boolean
+function module.serverStaysOnDeath()
+    if module.simRun.out then
+        return false
+    end
+    local host = (Network.lobbyPlayers or {})[1]
+    if type(host) ~= "table" then
+        return false
+    end
+    return not (Network.roomStarted == false and host.ready == true)
+end
+
+--- Simulation server: tell the relay where our game is (module.screenClass, a screen
+--- load counted as where it goes), when that changes and every second besides -- one
+--- datagram can be lost, and a run start may be waiting on it.
+module.serverWhere = { at = nil, sentMs = 0 }
+function module.pollServerWhere()
+    local w = module.serverWhere
+    if not Network.isServer() or not Network.isActive() or Network.reportWhere == nil then
+        w.at = nil
+        return
+    end
+    local at = module.screenClass(true)
+    local now = get_ms()
+    local try, ok, why = nil, nil, nil
+    if ServerReturn ~= nil then
+        try, ok, why = ServerReturn.report()
+    end
+    if at ~= w.at or ok ~= w.ok or now - w.sentMs >= 1000 then
+        if at ~= w.at and DesyncLog ~= nil and DesyncLog.earlyEvent ~= nil then
+            pcall(DesyncLog.earlyEvent, "server: at the %s", at) -- between runs, mostly
+        end
+        w.at, w.ok, w.sentMs = at, ok, now
+        Network.reportWhere(at, try, ok, why)
+    end
+end
+
+--- A player: the relay is holding the run we asked for until the server gets to our
+--- screen (a moment at most, see the relay's begin_run). Said once, so the wait does
+--- not read as the restart having been ignored.
+module.simHoldShown = false
+function module.pollSimHold()
+    local hold = Network.simHold == true and not Network.isServer() and not Network.isInRun()
+    if hold and not module.simHoldShown then
+        toast("Waiting a moment for the server to get here...")
+    end
+    module.simHoldShown = hold
+end
+
+--- Simulation server only: every player has gone or ended their adventure, and
+--- the server has reopened the lobby. A player's game finds that out for itself; a
+--- simulation server has no spelunker to, and would simulate an empty world on.
+local function onRunOver()
+    if not Network.isServer() or not Network.isInRun() then
+        return
+    end
+    clearRunState("run_over (no players left in the run)")
+    InputSync.endSession()
+    Network.phase = Network.PHASE.LOBBY
+    Network.playerNames = {}
+    toast("Run over -- waiting for players")
+end
+
 local function onDeath()
     if not Network.isInRun() then
+        return
+    end
+    -- We go on from here at once, to a floor that is booked: the next run's first, or one that is
+    -- loaded again for everybody. This death is one of before that (dev131). A vote to restart can
+    -- pass as the death screen fades in, and the new run was over then on the games that were
+    -- so far, which left the room.
+    if pendingWarp ~= nil or pendingMoWarp ~= nil then
         return
     end
     -- A QUICK RESTART kills the party to do its work, so ON.DEATH fires for a
@@ -4741,7 +5637,9 @@ local function onDeath()
     pcall(function()
         isRestart = (get_local_state().quest_flags & QUEST_RESET) ~= 0
     end)
-    if isRestart or get_ms() < restartSuppressUntil then
+    local goes = module.goes -- (as of the last frame of that floor)
+    local own = goes.on == SCREEN.LEVEL and goes.screen == SCREEN.DEATH and goes.loading ~= FADE.NONE
+    if (isRestart or get_ms() < restartSuppressUntil) and not own then
         return -- the restart paths own this death; leave the run intact for them
     end
     -- ON.DEATH means OUR whole party is dead. That happens on a real party wipe
@@ -4754,13 +5652,14 @@ local function onDeath()
     -- ignores). We do NOT ask the host for a floor rescue anymore — for End
     -- Adventure that rescue relaunched/desynced the run and couldn't be told
     -- apart from a give-up.
-    endMyAdventure(false) -- stay silent: pollGiveUpLeave toasts once it knows
+    endMyAdventure(false, true) -- stay silent: pollGiveUpLeave toasts once it knows
     -- Now decide what this death meant. A real party wipe fires on EVERY
     -- machine, so all soft-leave and the server reopens the room (we stay in the
     -- lobby to restart together). A solo End Adventure fires only here, so the
     -- room keeps running for the others — in that case we leave it entirely.
-    -- pollGiveUpLeave watches Network.roomStarted and resolves this.
+    -- pollGiveUpLeave asks the relay which it was.
     decideLeaveAtMs = get_ms()
+    module.waitSaid = false
 end
 
 --- Waits out a client party wipe: cleared by a rescue warp (the wipe was our
@@ -4822,12 +5721,16 @@ local function pollSessionAlive()
     if not runActive or Network.phase == Network.PHASE.INGAME then
         return
     end
-    local wasStarted = InputSync.hasStarted()
     clearRunState("pollSessionAlive (network session gone)")
     InputSync.endSession()
-    toast("Session ended — returning to camp")
-    local screen = get_local_state().screen
-    if wasStarted and (screen == SCREEN.LEVEL or screen == SCREEN.TRANSITION) then
+    toast((Network.rejoining ~= nil or Network.backFromRun)
+        and "The connection was lost. Getting back into the room..." or "Session ended — returning to camp")
+    -- Also where a load into the run is under way and its first frame has not come yet: a game that stood
+    -- still for ten seconds hears that it was let in and that the relay has lost it, in one go. It went
+    -- on into that floor and stayed there, in no run and never in the camp (dev131).
+    local state = get_local_state()
+    local screen = state.loading ~= FADE.NONE and state.screen_next or state.screen
+    if screen == SCREEN.LEVEL or screen == SCREEN.TRANSITION then
         moWarp(1, 1, THEME.BASE_CAMP)
     end
 end
@@ -4843,6 +5746,18 @@ local function pollRunOver()
         return
     end
     runEndedNoticeMs = runEndedNoticeMs or get_ms()
+    if Network.isServer() then
+        -- The relay says when (run_over), once a simulation server has had time to
+        -- finish the run in its own world (dev89): it is a moment behind the players,
+        -- and its party's death -- and the death screen a Quick Restart starts from
+        -- -- may still be coming. This is for a relay that never says, and then not
+        -- to the camp: between runs, pollPlayFlow decides where the server goes.
+        if get_ms() - runEndedNoticeMs >= 10000 then
+            runEndedNoticeMs = nil
+            onRunOver()
+        end
+        return
+    end
     if get_ms() - runEndedNoticeMs < 3000 then
         return
     end
@@ -4859,10 +5774,16 @@ end
 ---   * Real party wipe — everyone died, so the server reopened the room
 ---     (roomStarted == false). Stay put: the group restarts together from the
 ---     lobby, exactly as before.
----   * Solo End Adventure — the room is still running for the others
----     (roomStarted stays true past the decision window). Leave the room
----     entirely, handing off so the players still going aren't kicked. Their
----     machines already removed our spelunker (markGone + despawn).
+---   * Solo End Adventure — the room is still running for the others. Leave the
+---     room entirely. Their machines already removed our spelunker (markGone +
+---     despawn).
+---
+--- The relay knows which (dev131): it was told the frame we died on, and says "on" once
+--- another player's game is past it with somebody alive, and "wait" for as long as none
+--- has got there. Until then three seconds decided, and a party that had died together
+--- was torn apart by one game that was some seconds behind, or by one lost datagram. They
+--- still decide with a relay before 1.0.35. Any other answers as soon as it is heard, and if it is not
+--- heard at all, the room is looked for again as after any lost connection.
 local function pollGiveUpLeave()
     if decideLeaveAtMs == nil then
         return
@@ -4871,16 +5792,30 @@ local function pollGiveUpLeave()
         decideLeaveAtMs = nil -- already left the session, or never reached the lobby
         return
     end
-    if Network.roomStarted == false then
+    local answer, waited = Network.endAnswer(), get_ms() - decideLeaveAtMs
+    if Network.roomStarted == false or answer == "over" then
         -- the room reopened: everyone's party died, so it's a real wipe. Stay in
         -- the lobby and ready up — the group restarts together.
         decideLeaveAtMs = nil
         toast("Run over — pick your character for the next one!")
         return
     end
-    if get_ms() - decideLeaveAtMs >= GIVEUP_DECIDE_MS then
+    if answer == "wait" then
+        if waited >= 2000 and not module.waitSaid then
+            module.waitSaid = true
+            toast("Waiting for the others' games to get here...")
+        end
+        return
+    end
+    if answer == "on" or (waited >= GIVEUP_DECIDE_MS and (Network.isServer() or not Network.answersEnds())) then
         decideLeaveAtMs = nil
-        leaveRun(true) -- hand off: the others keep playing
+        if Network.isServer() then
+            -- Only the server's own party died: its world is not the players' any
+            -- more. It keeps its room and steps out of this run instead of leaving.
+            module.serverStepOut("its party died in its own world, not in the players'")
+            return
+        end
+        leaveRun() -- the others keep playing
         toast("You left the room")
     end
 end
@@ -4894,7 +5829,7 @@ end
 --- markGone us almost immediately — they keep playing without a freeze.
 ---
 --- We fully leave (not a soft-leave back to the lobby): "Exit Game" means the
---- player wants out, so we disconnect (hand-off so the others keep playing) and
+--- player wants out, so we disconnect (the others keep playing) and
 --- ride the fade out to the main menu, rather than getting re-launched into
 --- character select. Once we're leaving, phase is IDLE so nothing pulls us back.
 local function pollQuitLeave()
@@ -4904,12 +5839,13 @@ local function pollQuitLeave()
     local state = get_local_state()
     if (state.screen == SCREEN.LEVEL or state.screen == SCREEN.TRANSITION)
         and (state.screen_next == SCREEN.MENU or state.screen_next == SCREEN.TITLE) then
-        leaveRun(true) -- full leave, hand off so the rest of the lobby plays on
+        leaveRun() -- full leave; the rest of the lobby plays on
     end
 end
 
 local function onScreenChange()
     local screen = get_local_state().screen
+    module.isThrough() -- (as in PRE_LEVEL_GENERATION)
     -- Reaching the TITLE screen while in a session means the player used "Exit to
     -- Title": they've quit the online game entirely. Fully leave and tear down the
     -- session (network, bridge, run state) so NOTHING leaks into the next game.
@@ -4919,7 +5855,7 @@ local function onScreenChange()
     -- torn-down world (the "book on the character select" bug that then
     -- destabilised the mod and eventually crashed it).
     if screen == SCREEN.TITLE and Network.isActive() then
-        leaveRun(true) -- hand off so a public lobby carries on without us
+        leaveRun() -- the lobby carries on without us
         return
     end
     if Network.isInRun() then
@@ -4929,16 +5865,22 @@ local function onScreenChange()
         -- ended. Falls through so a quit-to-camp still marks us ready below.
         if screen == SCREEN.MENU or screen == SCREEN.TITLE then
             endMyAdventure()
-        elseif screen == SCREEN.CAMP and InputSync.hasStarted() then
+        elseif screen == SCREEN.CAMP and (InputSync.hasStarted() or module.hasGotThere()) then
+            -- (Else the run was heard of on the way to the camp, and our own warp into it comes next. Until dev133 it was only the first of the
+            -- two: whoever ended it as its first floor faded in stood in the camp, and in the run, and the others waited for good.)
             endMyAdventure()
         else
             return -- still in the run (normal level change): nothing to do
         end
     end
-    if Network.phase == Network.PHASE.LOBBY and screen == SCREEN.CAMP then
+    if screen ~= SCREEN.CAMP then
+        return
+    elseif Network.phase == Network.PHASE.LOBBY then
         announceLobbyReady()
         doorHookPending = true
         startRequested = false
+    else
+        sentReady = false -- (our line is gone: pollLobbyReady sees to this camp as soon as we are back in the room)
     end
 end
 
@@ -4951,13 +5893,13 @@ end
 --- screen change is skipped -- and by the time they re-enter the room the phase
 --- becomes LOBBY while they are ALREADY STANDING IN THE CAMP, so no further screen
 --- change ever comes. The result was a player who never announced readiness at
---- all: the server's join_pending is gated on `client.ready`, so the world host
---- was never told to fold them in and they sat in the camp indefinitely. That is
---- the "they were never set into the game" report.
+--- all, so nobody brought them into the run and they sat in the camp indefinitely.
+--- That is the "they were never set into the game" report.
 ---
 --- Now driven from a poll as well, so entering the lobby is enough on its own.
 function announceLobbyReady()
-        if not sentReady then
+        -- (not while it is open whether the run we died in goes on: ready is ready to come into it)
+        if not sentReady and decideLeaveAtMs == nil then
             sentReady = true
             -- trust player_select[1] only when a REAL character select ran on
             -- the way here (launchedPlayFlow). Otherwise it still holds the
@@ -4971,7 +5913,9 @@ function announceLobbyReady()
             -- PUBLIC lobby: NOT ready yet — you ready up by walking through the
             -- main door (send the char now so the roster has it either way).
             -- PRIVATE lobby: ready as soon as you reach the camp, as before.
-            myReady = not Network.isPublicRoom()
+            -- And so is whoever lost the connection in the run: they want to be back in it.
+            myReady = not Network.isPublicRoom() or Network.backFromRun == true
+            Network.backFromRun = nil
             myReadyDest = nil -- back in camp: readied at the main exit again
             Network.setReady(myReady, myPickedChar, nil)
             module.readyHealMs = get_ms() -- this IS the send; give it time to land
@@ -4981,6 +5925,17 @@ function announceLobbyReady()
                     tostring(Network.roomStarted))
             end
         end
+end
+
+--- Into a room by the menu (Network.connect): nothing counts there of the camp that we were in before. The end of a run
+--- forgets that too, but a room can be over without a run in it: the relay was started again, or our line was gone. Until
+--- dev133 the next room had no character select then. It took us for somebody who had gone back to the menu, and three seconds
+--- later we were out of it (pollMenuExit). And who had been ready in a public room was so in the next one, from the main menu.
+--- Nor does anything that was still open there: a restart without an answer, or whether the run that we had died in is over. Without a
+--- room both are given up, but a relay on the same PC answers before the next frame.
+function module.newRoom()
+    launchedPlayFlow, sentReady, startRequested, myReady, myReadyDest = false, false, false, false, nil
+    restartNonce, awaitingRestartUntil, lobbyRestartAttempts, decideLeaveAtMs = nil, 0, 0, nil
 end
 
 --- Put our readiness back when the server's copy of it no longer matches.
@@ -4995,16 +5950,14 @@ end
 --- player showed as not ready for good and the host's door answered "Waiting for
 --- everyone to pick a character..." with both characters picked.
 ---
---- Only once the room has REOPENED (`roomStarted == false`): readying while a run
---- is in progress asks the server to fold us back into that run (join_pending),
---- which is not something to repeat on a timer. Module-scoped: this file's main
---- chunk is at Lua's 200-local limit.
+--- While a run is on, too (dev131): who waits to come into it waited for ever after one
+--- lost datagram. Module-scoped: this file's main chunk is at Lua's 200-local limit.
 module.readyHealMs = 0
 function module.pollReadyHeal()
     if not sentReady or Network.phase ~= Network.PHASE.LOBBY or Network.isInRun() then
         return
     end
-    if Network.roomStarted ~= false or type(Network.lobbyPlayers) ~= "table" then
+    if type(Network.lobbyPlayers) ~= "table" then
         return
     end
     local mine = nil
@@ -5013,7 +5966,9 @@ function module.pollReadyHeal()
             mine = player
         end
     end
-    if mine == nil or (mine.ready == true) == myReady then
+    -- (who we play as is in that datagram as well, and nothing else says it until we go through a door. Relays before 1.0.38 do not
+    -- say whom they have for us)
+    if mine == nil or (mine.ready == true) == myReady and (mine.char == nil or myPickedChar == nil or mine.char == myPickedChar) then
         return
     end
     -- one datagram a second until the lobby push agrees: the first resend crosses
@@ -5025,25 +5980,22 @@ function module.pollReadyHeal()
     module.readyHealMs = now
     Network.setReady(myReady, myPickedChar, myReadyDest)
     if DesyncLog ~= nil then
-        DesyncLog.event("lobby ready RESENT: server has ready=%s, ours is %s",
-            tostring(mine.ready == true), tostring(myReady))
+        DesyncLog.event("lobby ready RESENT: server has ready=%s char=%s, ours is %s %s",
+            tostring(mine.ready == true), tostring(mine.char), tostring(myReady), tostring(myPickedChar))
     end
 end
 
 Network.onEvent("run_start", onRunStart)
-Network.onEvent("join_pending", onJoinPending)
-Network.onEvent("joindefer", module.onJoinDefer)
-Network.onEvent("foldfail", module.onFoldFail)
-Network.onEvent("foldstate", module.onFoldState)
 Network.onEvent("player_left", onPlayerLeft)
+Network.onEvent("run_over", onRunOver)
+Network.onEvent("sim_out", module.onSimOut)
 Network.onEvent("levelseed", onLevelSeed)
 Network.onEvent("resync_req", onResyncReq)
 Network.onEvent("floor_warp", onFloorWarp)
 Network.onEvent("restart_vote", onRestartVote)
 Network.onEvent("money", onMoney)
-Network.onEvent("petstyle", onPetStyle)
-Network.onEvent("savesync", onSaveSync)
 Network.onEvent("tready", module.onTransitionReady)
+Network.onEvent("floor_go", module.onFloorGo)
 
 -- Global infrastructure callbacks, registered once and never cleared: they all
 -- no-op unless a networked session is active.
@@ -5073,13 +6025,44 @@ module.ordered(ON.PRE_LOAD_SCREEN, "eventSync:preLoadScreen", function()
     if menuSkip then
         return true
     end
+    if module.ownWarp ~= nil then
+        local state = get_local_state()
+        if pendingMoWarp == nil and module.onOurWay() and not InputSync.hasStarted() and state.screen_next == SCREEN.CAMP then
+            -- Somebody left the death screen for the camp just as the run began. They stood in the camp then, and in the run, and the
+            -- others waited for them for good (dev133).
+            module.warpGoesOn(state)
+        end
+        local own = module.ownWarp
+        if module.loadIsOurs() then
+            if own.run == nil and not Network.isInRun() then
+                -- Out of a run nobody can say whether the mods have heard of it before us or after. And a press in that fade is over with it: if the
+                -- flag stayed up with the line gone, a run would begin by itself as soon as that is back.
+                module.warpGoesOn(state)
+            elseif own.run ~= nil and not (own.run == "camp" and own.raised)
+                or own.run == nil and own.screen == SCREEN.LEVEL and state.screen_next == SCREEN.LEVEL then
+                -- (whoever goes to the camp or the main menu instead gets there. But which floor is loaded again is not theirs to say, nor a mod's)
+                module.keepOurWay(state)
+            end
+            own.loads = own.run == nil and module.headingFor(state) or nil
+        end
+        if own.updates ~= nil and not own.through and DesyncLog ~= nil then
+            DesyncLog.event("run start: the floor is loaded in update %d after our warp (%d held), and the hosted mods have %s that a run begins",
+                own.updates, own.waits, own.tells == "not yet" and "NOT heard" or "heard")
+        end
+        module.isThrough()
+    end
+    -- the values of the game's save: the room host's where something is played, else our own. Before House.hold, which keeps
+    -- what it finds
+    if SaveShare ~= nil and SaveShare.tend ~= nil then
+        SafeCall("saveShare:tend", SaveShare.tend, true)
+    end
     -- LAST THING BEFORE THE ENGINE BLOCKS. Level generation runs no Lua of ours,
     -- so this is the final chance to tell the server we are alive but about to go
     -- quiet; without it a slow floor gets us dropped mid-run (see
     -- Network.sendLoadingNotice). Sent unconditionally and before the bracketed
     -- work below, so even a crash in that work leaves the warning already on the
     -- wire.
-    pcall(Network.sendLoadingNotice)
+    pcall(Network.sendLoadingNotice, true)
     -- bracketed: enforceRoster rebuilds the party (spawn_player) and
     -- applyStateSync writes inventories -- native calls that can hard-crash
     if DesyncLog ~= nil then
@@ -5106,13 +6089,19 @@ end)
 -- an unguarded set_callback(fn, nil) aborts the whole chunk (see main.lua).
 if ON.PRE_UPDATE ~= nil then
     set_callback(function()
-        if not Network.isActive() or Network.isInRun() then
+        if Network.isInRun() then
             return
         end
         local st = get_local_state()
+        module.carryOn(st)
+        if not Network.isActive() then
+            module.goes.on = nil
+            return
+        end
         local reset = 0
         pcall(function() reset = st.quest_flags & QUEST_RESET end)
         if reset == 0 then
+            module.noteGoing(st)
             return
         end
         if DesyncLog ~= nil and get_ms() >= restartProbeMs then
@@ -5122,7 +6111,16 @@ if ON.PRE_UPDATE ~= nil then
                 tostring(Network.phase), tostring(st.screen),
                 tostring(st.screen_next), tostring(st.loading))
         end
-        if get_ms() >= awaitingRestartUntil then
+        local own = module.ownWarp
+        if own ~= nil and not own.through and (own.raised or own.tells ~= nil) then
+            -- Nobody has pressed anything: a warp of our own has raised it, as every one out of the camp does. To the camp it goes on. Any other one was
+            -- into a run that is over for us by now, and goes nowhere. (Until dev135 it was taken for a press, and we asked for a run that nobody wanted.)
+            if own.t == THEME.BASE_CAMP then
+                st.quest_flags, own.raised = st.quest_flags & ~QUEST_RESET, false
+                return
+            end
+            module.ownWarp = nil
+        elseif get_ms() >= awaitingRestartUntil then
             if lobbyRestartAttempts >= 2 then
                 return -- gave up asking; let the local restart run rather than strand them
             end
@@ -5130,20 +6128,22 @@ if ON.PRE_UPDATE ~= nil then
             hostBeginRestart()
         end
         -- Cancel the local restart itself, exactly as suppressRestartFade does for
-        -- the in-run case: clear the flag and undo any fade already in flight.
+        -- the in-run case: clear the flag, and what was going on before goes on. (Until dev135
+        -- any fade was called off, that of our own way back to the camp too.)
         pcall(function()
             st.quest_flags = st.quest_flags & ~QUEST_RESET
             if st.loading ~= FADE.NONE then
-                st.screen_next = st.screen
-                st.world_next = st.world
-                st.level_next = st.level
-                st.theme_next = st.theme
-                st.loading = FADE.NONE
+                module.unpress(st)
             end
         end)
     end, ON.PRE_UPDATE)
 end
 module.ordered(ON.PRE_LEVEL_GENERATION, "eventSync:preLevelGeneration", function()
+    -- again, because not every load has a PRE_LOAD_SCREEN
+    module.isThrough()
+    if SaveShare ~= nil and SaveShare.tend ~= nil then
+        SafeCall("saveShare:tend", SaveShare.tend, true)
+    end
     -- bracketed: set_pre_coffin hooks a ThemeInfo virtual and the seed/roster
     -- enforcement below writes engine state mid-load
     if DesyncLog ~= nil then
@@ -5195,33 +6195,39 @@ set_callback(function()
     -- death recovery reads pendingWarp, so it must observe it BEFORE
     -- applyPendingWarp consumes it on the same frame
     SafeCall("eventSync:pollDeathRecovery", pollDeathRecovery)
-    SafeCall("eventSync:pollJoinAtTransition", pollJoinAtTransition)
-    SafeCall("eventSync:pollFoldWait", module.pollFoldWait)
     SafeCall("eventSync:applyPendingWarp", applyPendingWarp)
     SafeCall("eventSync:pollRestartResend", pollRestartResend)
+    SafeCall("eventSync:pollOnceMore", module.pollOnceMore)
+    SafeCall("eventSync:pollStartResend", module.pollStartResend)
     SafeCall("eventSync:pollRestartVote", pollRestartVote)
     SafeCall("eventSync:pollMenuExit", pollMenuExit)
     SafeCall("eventSync:pollQuitLeave", pollQuitLeave)
     SafeCall("eventSync:pollSessionAlive", pollSessionAlive)
     SafeCall("eventSync:pollRunOver", pollRunOver)
     SafeCall("eventSync:pollGiveUpLeave", pollGiveUpLeave)
+    SafeCall("eventSync:pollRunWithoutUs", module.pollRunWithoutUs)
+    SafeCall("eventSync:pollServerStepOut", module.pollServerStepOut)
+    SafeCall("eventSync:pollServerWhere", module.pollServerWhere)
+    SafeCall("eventSync:pollSimHold", module.pollSimHold)
     -- host keeps the next floor's seed flowing on the unreliable channel so a
     -- stalled reliable channel can't starve a non-host of it (see pollRebroadcastSeed)
     SafeCall("eventSync:pollRebroadcastSeed", pollRebroadcastSeed)
     SafeCall("eventSync:refreshBackLayerLights", refreshBackLayerLightsRender)
     -- last: execute any warp booked by the polls above (unless a load fade
     -- is in flight, in which case it waits — never warp mid-fade)
-    -- host publishes its pet style (lobby included, so peers hold it before 1-1)
-    SafeCall("eventSync:pollPetStyle", pollPetStyle)
-    -- Owns the RELEASE as well as the broadcast, so an override cannot outlive
-    -- the load it was taken for.
-    SafeCall("eventSync:pollSaveSync", pollSaveSync)
     SafeCall("eventSync:pollMoWarp", pollMoWarp)
     if DesyncLog ~= nil then
         DesyncLog.frameDone("guiframe:eventSync")
     end
 end, ON.GUIFRAME)
-set_callback(function()
+--- The per-frame polls ON.GAMEFRAME runs: a head of the ordered pass (module.ordered),
+--- so in a room hosting a mod they run before the mod's callbacks for it and for
+--- ON.FRAME, and a rollback replay (src/rollback.lua) runs them in that
+--- same place, once a replayed frame (Determinism.replayPass). As a callback of their
+--- own the engine ran them wherever its hash map put them, and a replay after the
+--- mod's: a layer-door travel the first play could make before 2.5's frame hooks
+--- looked, a replay made after them.
+function module.gameframeTick()
     if DesyncLog ~= nil then
         DesyncLog.frameMark("gameframe:eventSync")
     end
@@ -5231,7 +6237,18 @@ set_callback(function()
     if DesyncLog ~= nil then
         DesyncLog.frameDone("gameframe:eventSync")
     end
-end, ON.GAMEFRAME)
+end
+-- in the pass, as module.ordered decides: without Determinism a callback of its own,
+-- which a replay runs itself (rollback.lua's gameframePass asks this)
+module.gameframeOrdered = rawget(_G, "Determinism") ~= nil and type(Determinism.head) == "function"
+    and type(Determinism.tail) == "function"
+module.ordered(ON.GAMEFRAME, "eventSync:gameframe", function()
+    local rb = rawget(_G, "Rollback")
+    if not module.gameframeOrdered and rb ~= nil and rb.resimulating == true then
+        return -- the replay runs it, at the replayed frame's turn
+    end
+    module.gameframeTick()
+end)
 -- The leaked-entity sweep runs at POST_UPDATE, NOT on GAMEFRAME with the other
 -- per-frame polls. GAMEFRAME fires from inside the engine's update — that is why a
 -- crash there reads `IN engineUpdate` — so destroying entities from it means
@@ -5244,6 +6261,34 @@ end, ON.GAMEFRAME)
 -- Bracketed with its own frame mark: this destroys engine objects, so if it ever
 -- IS the thing that dies, crash_frame.txt must say so by name instead of leaving
 -- it indistinguishable from the engine's own update.
+function module.installHidePress() -- (a function: this chunk is at Lua's 200-local limit)
+    if Determinism ~= nil and Determinism.beforeLoaded ~= nil then
+        Determinism.beforeLoaded(function(state) module.carryOn(state) end) -- (else `hidePress` would do that, and count as asked for this load already)
+    end
+    for _, name in ipairs({ "POST_UPDATE", "RESET", "LOADING" }) do
+        local event = ON[name]
+        if event ~= nil then
+            module.ordered(event, "eventSync:hidePress", function()
+                return module.hidePress(event)
+            end)
+            if name ~= "POST_UPDATE" then
+                module.ordered(event, "eventSync:afterTheMods", function()
+                    module.afterTheMods(event)
+                end, true)
+            end
+        end
+    end
+end
+module.installHidePress()
+for _, name in ipairs({ "PRE_UPDATE", "POST_UPDATE" }) do
+    local note = name == "PRE_UPDATE" and module.noteBeforeAnUpdate or module.noteAfterTheMods
+    if ON[name] ~= nil then
+        module.ordered(ON[name], "eventSync:noteAfterTheMods", function()
+            SafeCall("eventSync:noteAfterTheMods", note)
+        end, true)
+    end
+end
+module.sweepTick = pollSweepParked -- once a frame at most, whoever calls it (InputSync.catchUp)
 if ON.POST_UPDATE ~= nil then
     set_callback(function()
         if DesyncLog ~= nil then
@@ -5269,12 +6314,13 @@ set_callback(function()
         pendingLayerTravel = {}
     end)
 end, ON.PRE_LEVEL_DESTRUCTION)
-set_callback(function()
+-- (before the mods hear of anything that comes at the end of that update, wherever the engine keeps these two)
+module.ordered(ON.DEATH, "eventSync:onDeath", function()
     SafeCall("eventSync:onDeath", onDeath)
-end, ON.DEATH)
-set_callback(function()
+end)
+module.ordered(ON.SCREEN, "eventSync:onScreenChange", function()
     SafeCall("eventSync:onScreenChange", onScreenChange)
-end, ON.SCREEN)
+end)
 
 EventSync = module
 return module

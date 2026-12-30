@@ -396,11 +396,15 @@ end
 -- status line and chat keep the bold upright style the game uses in a level.
 local MENU_STYLE = "italic"
 
+--- The line between the hints is no smaller than this. What does not fit goes into more lines, as many as the
+--- panel has room for before they get smaller again.
+local MIDDLE_LEAST, MIDDLE_LINES = 15, 5
+
 --- The OPTIONS-style page: the walls, the top panel and its scroll with the title, the
 --- rows, and the bottom panel with the hints.
 ---
 --- m.title; m.rows = { { name, value?, changes?, field?, selected, editing } };
---- m.hintLeft, m.hintRight, m.middle, m.middleError; m.alpha
+--- m.hintLeft, m.hintRight, m.middle (in more lines than one if it is long), m.middleError; m.alpha
 function module.page(ctx, m)
     local a = m.alpha or 1
     module.sprite(ctx, "wall_back", 0, 0, 1920, 1080, a)
@@ -458,8 +462,19 @@ function module.page(ctx, m)
         local to = 1500 - module.width(ctx, right, 22, MENU_STYLE) - 40
         local room = math.max(80, to - from)
         local cx = math.max(from + room / 2, math.min(960, to - room / 2))
-        module.text(ctx, m.middle, cx, 975, module.fit(ctx, m.middle, 20, room, MENU_STYLE),
-            m.middleError and "error" or "hint_dim", "center", MENU_STYLE, a)
+        local size, lines = module.fit(ctx, m.middle, 20, room, MENU_STYLE), { m.middle }
+        if size < MIDDLE_LEAST then
+            size = MIDDLE_LEAST + 2
+            repeat
+                size = size - 1
+                lines = module.wrap(ctx, m.middle, size, room, MENU_STYLE)
+            until #lines <= MIDDLE_LINES or size <= 10
+        end
+        for i = 1, #lines do
+            module.text(ctx, lines[i], cx, 975 + (i - (#lines + 1) / 2) * size * 1.7,
+                module.fit(ctx, lines[i], size, room, MENU_STYLE),
+                m.middleError and "error" or "hint_dim", "center", MENU_STYLE, a)
+        end
     end
 end
 

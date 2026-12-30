@@ -506,3 +506,37 @@ def test_a_rare_expensive_callback_is_surfaced_though_its_average_is_tiny():
         "the callback that costs 25ms once every 300 frames was never reported -- "
         "it is 0.25% of the window, so ranking by average buries it")
     assert "worst   25ms" in spikes[0], spikes[0]
+
+
+def test_waiting_for_a_crashed_client_does_not_replace_live_post_updates():
+    # BSKU: at 25:816 player 2 waited for slot 1. Five seconds into the wait
+    # the sweeper cleared and replaced all eight POST_UPDATE callbacks.
+    rt = runtime()
+    rt.execute("""
+        nowValue = 1000
+        local held = true
+        InputSync = { heldFrame = function() return held end }
+        for i = 1, 8 do set_callback(function() end, ON.POST_UPDATE) end
+        fire(ON.POST_UPDATE)
+        local gate = set_callback(function() end, ON.PRE_UPDATE)
+        fire(ON.PRE_UPDATE)
+        Callbacks.sweep()
+        registry[gate] = nil
+        for i = 1, 24 do
+            nowValue = nowValue + 250
+            fire(ON.PRE_UPDATE)
+            Callbacks.sweep()
+        end
+        held = false
+        nowValue = nowValue + 100
+        Callbacks.sweep()
+        -- No POST_UPDATE yet, even on this first unblocked frame.
+        onlyGateCleared = #cleared == 1 and cleared[1] == gate
+        for i = 1, 21 do
+            nowValue = nowValue + 250
+            fire(ON.PRE_UPDATE)
+            Callbacks.sweep()
+        end
+    """)
+    assert rt.eval("onlyGateCleared") is True
+    assert rt.eval("#cleared") == 9, "after the hold a stale POST_UPDATE must still be replaced"

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import importlib.util
 import pathlib
+import zipfile
 
 import pytest
 
@@ -39,7 +40,7 @@ def artifacts():
 
 def test_every_directory_the_setup_links_is_excluded(artifacts):
     dirs, _, _ = artifacts
-    assert {"Data", "res", "soundbank"} <= dirs, dirs
+    assert {"Data", "res", "soundbank", "mo_pictures"} <= dirs, dirs
 
 
 def test_every_file_the_setup_copies_is_excluded(artifacts):
@@ -76,6 +77,42 @@ def test_packaging_refuses_rather_than_guesses(tmp_path, monkeypatch):
     with pytest.raises(SystemExit):
         module.setup_artifacts()
 
+
+def test_nothing_that_is_this_machines_own_goes_into_the_zip(tmp_path, monkeypatch):
+    """Who this game is to the relay, the room code of its server, its switches and logs, and the
+    Discord bot's password. Each new `mo_` file had to be thought of here until dev131, and the ids and
+    the password were not."""
+    module = spike2()
+    here = tmp_path / "Mods" / "Packs" / "fyi.modded-online-loader"
+    (here / "src").mkdir(parents=True)
+    (here / "server").mkdir()
+    for name in ("src/packSetup.lua", "src/saveShare.lua"):
+        (here / name).write_text((PACK / name).read_text(encoding="utf-8"), encoding="utf-8")
+    ours = {"main.lua", "README.md", "src/packSetup.lua", "src/saveShare.lua", "server/server.py", "server/referee.py",
+            "server/discord_config.example.json"}
+    theirs = {"mo_player_id.txt", "mo_server_id.txt", "mo_server_room.txt", "mo_server.on", "mo_late.on.txt",
+              "mo_journal.txt", "mo_profile.off", "mo_own_fields.txt", "save.dat", "save.dat.mo_mine", "savegame.sav.mo_absent",
+              "save.dat.mo_of", "save.dat.a mod.mo_kept", "savegame.sav.fyi.hdmod.mo_kept", "savegame.sav.mo_of", "savegame.bak",
+              "save.dat.a mod.mo_played", "save.dat.a mod.mo_older3", "savegame.sav.a mod (older).mo_kept", "savegame.sav.pl.mo_before",
+              "config.json", "desync_log.txt", "crash_notes.txt", "crash_frame.txt", "server/relay_log.txt",
+              "server/relay_log.txt.1", "server/discord_config.json", "modded_online_settings.json", "modded_online_boot.log",
+              "mo_files.txt", "mo_pictures/a mod/textures/items.png", "Data/Textures/items.png"}
+    for name in ours | theirs:
+        if not (here / name).exists():
+            (here / name).parent.mkdir(parents=True, exist_ok=True)
+            (here / name).write_text("x", encoding="utf-8")
+    monkeypatch.setattr(module, "HERE", here)
+    monkeypatch.setattr(module, "GAME_ROOT", tmp_path)
+    assert module.package() == 0
+    with zipfile.ZipFile(tmp_path / "fyi.modded-online-loader.zip") as z:
+        assert {n.split("/", 1)[1] for n in z.namelist()} == ours
+
+
+def test_no_file_of_ours_looks_like_one_of_those():
+    """...or it would be missing from the zip."""
+    assert not [p.name for p in PACK.rglob("mo_*") if p.suffix in (".lua", ".py", ".md")]
+
+
 def test_clean_undoes_the_setup_from_outside_the_game(tmp_path, monkeypatch):
     """The in-game button needs Modded Online enabled and running. This exists for
     the opposite case: the loader disabled, its mirrored copy of a mod's assets
@@ -93,6 +130,9 @@ def test_clean_undoes_the_setup_from_outside_the_game(tmp_path, monkeypatch):
     # what a session of hosting leaves behind
     (here / "res").mkdir()
     (here / "res" / "boulder.png").write_text("a hard link", encoding="utf-8")
+    (here / "mo_pictures" / "fyi.hdmod" / "looks").mkdir(parents=True)
+    (here / "mo_pictures" / "fyi.hdmod" / "looks" / "tree.png").write_text("another", encoding="utf-8")
+    (here / "mo_files.txt").write_text("[fyi.hdmod]", encoding="utf-8")
     (here / "mod_info.json").write_text("{}", encoding="utf-8")
     (here / "strings00_mod.str").write_text("text", encoding="utf-8")
     (here / "mo_host.on").write_text("fyi.hdmod", encoding="utf-8")
@@ -107,11 +147,39 @@ def test_clean_undoes_the_setup_from_outside_the_game(tmp_path, monkeypatch):
     assert module.clean() == 0
 
     assert not (here / "res").exists(), "the mirrored assets were left behind"
+    assert not (here / "mo_pictures").exists() and not (here / "mo_files.txt").exists()
     assert not (here / "mod_info.json").exists(), "the sprite map was left behind"
     assert not (here / "strings00_mod.str").exists()
     assert not (here / "mo_host.on").exists(), "still armed to host"
     restored = order.read_text(encoding="utf-8").splitlines()
     assert restored[0] == "fyi.hdmod", "the mod was not re-enabled"
+
+
+@pytest.mark.parametrize("borrowed", [False, True])
+def test_clean_keeps_what_was_reached_in_the_mods(tmp_path, monkeypatch, borrowed):
+    """It is not the setup's. Until dev132 this deleted it. After a session of an older version that ended on a room host's
+    save, the next start of the game puts the player's own back, so all of that stays as it is."""
+    module = spike2()
+    here = tmp_path / "pack"
+    (here / "src").mkdir(parents=True)
+    for name in ("packSetup.lua", "saveShare.lua"):
+        (here / "src" / name).write_text((PACK / "src" / name).read_text(encoding="utf-8"), encoding="utf-8")
+    files = {"save.dat": "ten hours", "savegame.sav": "three shortcuts", "savegame.sav.mo_of": "fyi.hdmod",
+             "savegame.sav.fyi.hdmod.mo_kept": "two shortcuts", "savegame.sav.fyi.hdmod.mo_older6": "one shortcut",
+             "save.dat.randomizer.mo_kept": "an hour", "save.dat.randomizer.mo_played": "", "savegame.sav.mo_before": "the player's"}
+    if borrowed:
+        files |= {"save.dat.mo_mine": "ten hours", "savegame.sav.mo_absent": "", "mo_own_fields.txt": "shortcuts=1"}
+    for name, what in {**files, "mo_host.on": "fyi.hdmod"}.items():
+        (here / name).write_text(what, encoding="utf-8")
+    monkeypatch.setattr(module, "HERE", here)
+    monkeypatch.setattr(module, "PACKS", tmp_path)
+    monkeypatch.setattr(module, "LOAD_ORDER", tmp_path / "load_order.txt")
+    assert module.clean() == 0
+    left = {path.name: path.read_text(encoding="utf-8") for path in here.iterdir() if path.is_file()}
+    assert left == (files if borrowed else {
+        "save.dat.unknown.mo_kept": "ten hours", "savegame.sav.fyi.hdmod.mo_kept": "three shortcuts",
+        "savegame.sav.fyi.hdmod.mo_older7": "two shortcuts", "savegame.sav.fyi.hdmod.mo_older6": "one shortcut",
+        "save.dat.randomizer.mo_kept": "an hour", "save.dat.randomizer.mo_played": "", "savegame.sav.mo_before": "the player's"})
 
 
 def test_clean_never_deletes_through_a_junction(tmp_path, monkeypatch):

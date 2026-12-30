@@ -15,13 +15,13 @@ server other than the one it expects says so in a toast and in the log. Check wi
 | # | Bug | State |
 |---|---|---|
 | 1 | A peer kept the room host's progression after leaving | **FIXED**, shipped (`ef0b102`, PR #1) |
-| 2 | hdmod's journal crashes the game when hosted | **NOT FIXED.** Workaround works — see section 2 |
+| 2 | hdmod's journal crashes the game when hosted | **FIXED** in dev136, for every mod and without a file, not yet played in the real game — section 2 |
 | 3 | The tutorial door started an ordinary run | **FIXED**, confirmed in game |
 | 4 | The tutorial crashed entering level 2 | **FIXED** in dev62 by windowing, confirmed in game. dev61's fix was tested and failed — see section 2, "Tutorial level 2" |
 | 5 | Multiplayer tutorial: floors desynced from 1-2 on | The journal half is **FIXED** in dev63 (no resync at a journal any more). **Still open:** a `POSITION DESYNC` on tutorial 1-2 with a resync at 1-3 — section 5 |
 | 6 | After the tutorial, the camp door waited "for everyone to pick a character" | **FIXED** in dev63 / server 1.0.12, confirmed in game (the run after the tutorial started) |
 | 7 | Mama Tunnel's donation happened on one machine only (bombs desynced) | **FIXED** in dev64; the dev64 session "seemed to work" — section 7 |
-| 8 | The tutorial came back after the first real run | **FIXED** in dev64; the dev64 session "seemed to work" — section 8 |
+| 8 | The tutorial came back after the first real run | Reported again on 28 December 2026. **FIXED** in dev137, for every mod and for guests too. The owner played that build with HDmod the same day: "it seemed to work as intended" — section 8 |
 | 9 | Udjat key and chest on two floors, sometimes two keys | **FIXED** in dev64; the dev64 session "seemed to work" — section 9 |
 | 10 | Jungle floors desynced (2-4: one extra frog on a lily pad) | **FIXED** in dev65, not yet confirmed in game — section 10 |
 | 11 | Desync logs sent to a Discord channel automatically (opt-in) | **NEW** in dev65 / server 1.0.13. **Working in game** (room PTHP, dev83, posted both players' logs). Since dev78 a log goes the moment the "Desync detected" popup appears (section 19); dev84 sends one log per player per desync, where PTHP got two each — section 11 |
@@ -48,9 +48,8 @@ fixes. `git log --oneline origin/main..HEAD` shows what a branch adds.
 empty" in section 2. A stale `desync_log.txt` used to ship *inside the repo* and cost
 two rounds of debugging. Delete any copy still sitting in your pack folder.
 
-**Short version:** 1 and 3 are done. 2 is not, but it is now playable, fully measured
-on the hosted side, and blocked on exactly one measurement that takes about five
-minutes — see "THE ONE MEASUREMENT STILL MISSING".
+**Short version:** 1 and 3 are done. 2 is too since dev136, without the measurement that
+is called missing there: the game never gets the longer list any more.
 
 ---
 
@@ -90,7 +89,23 @@ Also fixed alongside it:
 
 ---
 
-## 2. hdmod's journal crashes the game when hosted — NOT FIXED (workaround works)
+## 2. hdmod's journal crashes the game when hosted — FIXED in dev136, not yet played in the real game
+
+### Since dev136
+
+What dev62 did for one chapter of one mod, and only with a file in the pack's folder, is now done for
+every chapter and every hosted mod, always: the game never gets more pages than it has built, and the
+journal shows a window onto the mod's list. When the reader comes to its end, the pages that are there get
+the numbers of the next ones. So all 20 pages can be read in the camp, and not only the first 8.
+`journal` in `src/modHost.lua`, SERVER_MODE.md "A mod's own screens", CHANGELOG `2.0.0-dev136`.
+
+`mo_nojournalpages.on` is not needed any more and can go. Only with the word `restore` in it does it
+still do something: the game keeps its own pages, to compare.
+
+`GameManager()` and `JournalUI()` do work in the real game: Overlunky puts `game_manager` into each script's
+own table (`populate_lua_env`), and only `state` and `prng` sit behind an `__index`.
+
+What follows is the state before that, dev55 to dev86. What was measured there still counts.
 
 ### Symptom
 
@@ -102,7 +117,7 @@ The tutorial used to crash too, because hdmod's tutorial auto-opens the journal 
 fade-in (`lib/tutorial/logic.lua:70-71` → `schedule_story_on_fade_in`). See "the two
 cases are different" below — that one may now be fine on its own.
 
-### Play around it today
+### Play around it until dev135
 
 Create `mo_nojournalpages.on` in the pack folder. **Empty is correct** — that means
 `sameids` as of dev59, which stops the crash and keeps hdmod's own page content.
@@ -124,7 +139,7 @@ opening page 10`. **Growth is fatal when hosted on every path — camp and tutor
 pages has never crashed; 12 and 20 always have.** Do not retry any fix that grows the
 list.
 
-**dev62 (current, confirmed in game): a window, never growth.** When hdmod
+**dev62 (until dev135, confirmed in game): a window, never growth.** When hdmod
 opens a story page past 8, the engine gets 8 pages that *are* the story entries being
 shown (`offset = page - 2`), the sandbox's `show_journal` points the journal at
 `page - offset` right after the real call, and the sandbox's `game_manager` adds the
@@ -429,7 +444,16 @@ other player confirms a donation. The other player's press could then land in th
 handful of frames already sent before the pause menu opened. The window is the input
 delay, about 7 frames.
 
-## 8. The tutorial came back after the first real run — FIXED in dev64; the dev64 session seemed to work
+## 8. The tutorial came back after the first real run — FIXED in dev137, played on 28 December 2026
+
+### Since dev137
+
+It came back: what dev64 did (below) left somebody alone who had not taken the journal, and since dev133 it did not reach a guest's own save. Now `prologueEnds` in
+`src/saveShare.lua` ends the prologue in every run that begins through the main exit, wherever it was, for every mod and for everybody who is in that run. The adapter is
+still there and finds nothing to do any more. The `tutorial=2` in the probe's line, which dev64 took for that number, is most likely hdmod's own name for its tutorial. The line
+`camp doors hooked: ... | prologue at 4 of 4` has the number itself.
+
+### Until then
 
 hdmod's prologue is the engine's `savegame.tutorial_state`: 0 nothing, 1 journal got,
 2 key spawned, 3 door unlocked, 4 complete. hdmod treats 2 or lower as "prologue
@@ -1119,7 +1143,7 @@ both had `mo_trace.on`):
   Nothing was swept on any other floor of the session; a floor's first sweep is always
   logged. 2.5's `replaceSpawnedEntities` (helpers2.lua:789) parks each
   entity it replaces through `sweepUnderTheRug` (711): `move_entity` to (-1000, -1000) and
-  a post-update hook that destroys it, which never runs out there (README, "Leaked
+  a post-update hook that destroys it, which never runs out there (SERVER_MODE.md, "Parked
   entities"). Solo, those stay parked until the teardown takes them. The old sweep line did
   not say what they were.
 - **The Lua error** the player saw "a couple of floors before" is in neither desync log: no
@@ -1495,14 +1519,15 @@ starting. Create them empty unless the table says the contents mean something.
 
 | Flag | Effect |
 |---|---|
-| `mo_trace.on` | per-frame crash trace → `crash_frame.txt` (one line: what was running when the process died) and `crash_notes.txt` (appending, bounded to 400 lines). Writes every frame — expect stutter. Since dev79 a hosted callback's mark names its event or API and the mod's own name for it, and each load phase leaves a `load:` mark. Keep the same flags on both machines: the journal probe registers a callback only where one of its flags is present, which moves every later callback id on that machine. |
+| `mo_trace.on` | per-frame crash trace → `crash_frame.txt` (one line: what was running when the process died) and `crash_notes.txt` (appending, bounded to 400 lines). Writes every frame — expect stutter. Since dev105 an empty file is the light trace: one `IN+` mark for a run of hosted callbacks; a line `full` in it marks every hosted call singly, as before, and is slow with a big mod (ZMAQ: 2 µs a call without, 15 to 60 µs with). Since dev79 a hosted callback's mark names its event or API and the mod's own name for it, and each load phase leaves a `load:` mark. Keep the same flags on both machines: the journal probe registers a callback only where one of its flags is present, which moves every later callback id on that machine. |
 | `mo_nodeterminism.on` | hosted mods run on raw `pairs` / `math.random` / `get_frame`. **Networked runs desync.** |
 | `mo_nowrap.on` | hosted callbacks go to the engine unwrapped. Loses their names in the trace. |
-| `mo_journalprobe.on` | logs what the engine offered the journal-chapter callback and what the mod returned, to `mo_journal.txt` and `spelunky.log`. Overrides nothing; no per-frame cost. **This is the one to use for section 2's missing measurement.** |
+| `mo_soundhooks.on` | simulation server only: hosted sound callbacks go to the engine again, as before dev117. |
+| `mo_journalprobe.on` | logs what the engine offered the journal-chapter callback and what the mod returned, to `mo_journal.txt` and `spelunky.log`. Overrides nothing; no per-frame cost. Since dev136 a test build writes what a mod's own journal gets into `mo_journal.txt` without it too. |
 | `mo_menuprobe.on` | logs the script API, the MENU_* textures, the main menu's state and input, and the OPTIONS screen's panels to `mo_menuprobe.txt` (section 15). Contents add modes: `draw` (test drawing for screenshots), `capture` (whether the keyboard reaches the menu input while taken). Costs one file check when absent. |
 | `mo_nomenuhook.on` | the main menu takeover stays off: the ONLINE row is the game's own, and the `[O]` chip and key open MODDED ONLINE. |
 | `mo_novanillaui.on` | the menu, popups and plaques keep the old ImGui look instead of the game's (section 15). |
-| `mo_nojournalpages.on` | probe overrides the journal page list. Contents pick the mode: **empty = `sameids`** (engine's count, ids 601+ — stops the crash AND keeps the mod's content), `restore` = the engine's own list unchanged (the non-crashing control), `grow` = 20 entries with the engine's own ids. |
+| `mo_nojournalpages.on` | since dev136 only `restore` in it does something: the engine's own list unchanged, to compare. Until dev135 the probe overrode the journal page list: **empty = `sameids`** (engine's count, ids 601+), `grow` = 20 entries with the engine's own ids. |
 
 Each announces itself in `spelunky.log` when active, and `determinism=` appears in the
 desync-log header.
@@ -1511,7 +1536,7 @@ desync-log header.
 
 | File | Written when | Survives a native crash |
 |---|---|---|
-| `mo_journal.txt` | either journal flag is set | **yes** — opened and closed per line, and mirrored to `spelunky.log`. Bounded at 400 lines; repeated page-render lines collapse to one plus a count, so the budget is not eaten by a second of rendering. |
+| `mo_journal.txt` | either journal flag is set, and in a test build whenever a mod has pages of its own for a chapter | **yes** — opened and closed per line, and mirrored to `spelunky.log`. Bounded at 400 lines; repeated page-render lines collapse to one plus a count, so the budget is not eaten by a second of rendering. |
 | `crash_frame.txt` / `crash_notes.txt` | `mo_trace.on` | yes, but costs a file write every frame |
 | `mo_menuprobe.txt` | `mo_menuprobe.on` | yes: opened and closed per line. Started fresh at each launch, bounded at 400 lines. |
 | `mo_vanillaui.txt` | always: `drawing` before the first vanilla draw of a session, `ok` after it | yes: a `drawing` left behind means that draw killed the game, and the old look is used until the file is deleted (section 15) |
@@ -1621,4 +1646,4 @@ and `save.dat.parked_for_journal_test`. If you add an artifact to `.gitignore`, 
 3. The single highest-value thing available is **the native page-count measurement**
    in section 2. It is about five minutes of game time, it needs no code, and it
    decides which of two unrelated fixes the journal crash actually needs. Everything
-   else in section 2 is already measured — do not re-derive it.
+   else in section 2 is already measured — do not re-derive it. (Since dev136 nothing depends on it any more.)

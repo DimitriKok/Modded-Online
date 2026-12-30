@@ -1,0 +1,49 @@
+# The relay of Modded Online as a service (HOSTING.md). install.sh puts this into /etc/systemd/system.
+# Do not change it there, the next update would undo that: options go into /etc/modded-online.conf.
+
+[Unit]
+Description=Modded Online relay for Spelunky 2
+Wants=network-online.target
+After=network-online.target
+# start it again however often it ends
+StartLimitIntervalSec=0
+
+[Service]
+# it says itself when it listens, how many are playing, and that it is alive (tell_systemd in server.py)
+Type=notify
+WatchdogSec=60
+Restart=always
+RestartSec=2
+User=modded-online
+EnvironmentFile=/etc/modded-online.conf
+ExecStart=/usr/bin/python3 -u /opt/modded-online/current/server.py --dedicated --log-folder /var/log/modded-online $OPTIONS
+WorkingDirectory=/opt/modded-online/current
+LogsDirectory=modded-online
+Environment=PYTHONDONTWRITEBYTECODE=1
+
+# What comes from the internet is read in this process, so it may do no more on this machine than it has to:
+# read its own files, write its log, and talk to the network.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

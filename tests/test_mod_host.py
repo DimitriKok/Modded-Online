@@ -182,6 +182,89 @@ def test_the_mod_still_sees_the_engine(fake_pack):
     assert "ON" not in missing
 
 
+# Playlunky's update of November 2026 ("Make global `state` and `prng` always use "local"
+# versions of the data"): Overlunky no longer puts `state` and `prng` in a script's
+# environment as fields. The environment has a metatable whose __index answers those two
+# names, with the current heap's, afresh on every read (lua_vm.cpp, populate_lua_env).
+# The sandbox read ours with rawget, which no metatable answers: every hosted mod got
+# nil for both, and 2.5 stopped working under Modded Online on every machine.
+NEW_PLAYLUNKY_GLOBALS = """
+heapState = { time_level = 41, screen = 12 }
+heapPrng = { random = function(self) return 7 end }
+stateReads = 0
+setmetatable(_G, { __index = function(_, key)
+    if key == "state" then
+        stateReads = stateReads + 1
+        -- a new object every read, as sol hands out a pointer: never the same twice
+        return setmetatable({}, { __index = heapState, __newindex = heapState })
+    elseif key == "prng" then
+        return setmetatable({}, { __index = heapPrng })
+    end
+    return nil
+end })
+probe = {}
+"""
+
+
+def test_the_mod_sees_state_and_prng_where_the_engine_answers_them_through_a_metatable(fake_pack):
+    fake_pack("main.lua", """
+        probe.level = state.time_level
+        probe.roll = prng:random()
+        state.screen = 13
+        set_callback(function() probe.later = state.time_level end, ON.GAMEFRAME)
+    """)
+    rt = runtime()
+    rt.execute(NEW_PLAYLUNKY_GLOBALS)
+    assert rt.eval("rawget(_G, 'state')") is None, "the test's engine has state as a field after all"
+    report = rt.eval("ModHost.host")("fake.mod", rt.eval("{ inert = false }"))
+    assert report["ok"] is True, report["err"]
+    assert rt.eval("probe.level") == 41 and rt.eval("probe.roll") == 7
+    assert rt.eval("heapState.screen") == 13, "a write through the mod's state did not reach the engine's"
+    missing = [str(v) for v in report["missing"].values()]
+    assert "state" not in missing and "prng" not in missing, missing
+
+
+def test_and_it_is_the_engines_of_the_moment_on_every_read(fake_pack):
+    """ "Local" is the point of the engine's change: what `state` is, is asked each time.
+    The sandbox keeps no copy of its own."""
+    fake_pack("main.lua", """
+        function readLevel() return state.time_level end
+        probe.read = readLevel
+    """)
+    rt = runtime()
+    rt.execute(NEW_PLAYLUNKY_GLOBALS)
+    rt.eval("ModHost.host")("fake.mod", rt.eval("{ inert = false }"))
+    assert rt.eval("probe.read()") == 41
+    rt.execute("heapState = { time_level = 99 }")  # another heap is the current one
+    assert rt.eval("probe.read()") == 99
+    assert rt.eval("stateReads") == 2
+
+
+def test_a_global_nobody_answers_is_still_reported_with_that_metatable(fake_pack):
+    fake_pack("main.lua", """
+        local a = SOME_PLAYLUNKY_THING
+        probe.level = state.time_level
+    """)
+    rt = runtime()
+    rt.execute(NEW_PLAYLUNKY_GLOBALS)
+    report = rt.eval("ModHost.host")("fake.mod", rt.eval("{ inert = false }"))
+    missing = [str(v) for v in report["missing"].values()]
+    assert missing == ["SOME_PLAYLUNKY_THING"], missing
+
+
+def test_state_and_prng_as_fields_are_seen_as_before(fake_pack):
+    """An older Playlunky: both are plain fields of the script's environment."""
+    fake_pack("main.lua", """
+        probe.level = state.time_level
+        probe.roll = prng:random()
+    """)
+    rt = runtime()
+    rt.execute("probe = {}; state = { time_level = 5 }; prng = { random = function() return 3 end }")
+    report = rt.eval("ModHost.host")("fake.mod", rt.eval("{ inert = false }"))
+    assert report["ok"] is True, report["err"]
+    assert rt.eval("probe.level") == 5 and rt.eval("probe.roll") == 3
+
+
 def test_inert_mode_lets_nothing_reach_the_engine(fake_pack):
     """What makes the spike safe to run in a live game."""
     fake_pack("main.lua", """
@@ -280,6 +363,105 @@ def test_a_module_that_exists_but_throws_is_still_an_error(fake_pack):
     assert len(report["missingModules"]) == 0
 
 
+def test_a_file_that_returns_nothing_gives_true(fake_pack):
+    """Lua's own rule, and the engine's `require` goes by it. Ours gave nil until dev134, which is what a file that is not there gives.
+    A mod that looks took each of its own files for missing and stopped at the first one (27 December 2026)."""
+    fake_pack("main.lua", """
+        local function load(name)
+            local value = require(name)
+            if value == nil then error(name .. " is missing from the folder of this mod") end
+            return value
+        end
+        probe.first, probe.again = load("src.sounds"), load("src.sounds")
+        probe.safe = SafeImport({ path = "src.sounds" })
+        probe.own, probe.no, probe.gone = load("src.own"), load("src.no"), require("src.gone")
+    """)
+    fake_pack("src/sounds.lua", "probe.runs = (probe.runs or 0) + 1")
+    fake_pack("src/own.lua", "return 'its own'")
+    fake_pack("src/no.lua", "return false")
+    rt = runtime()
+    rt.execute("probe = {}")
+    report = rt.eval("ModHost.host")("fake.mod")
+    assert report["ok"] is True, report["err"]
+    assert rt.eval("probe.first") is True and rt.eval("probe.again") is True and rt.eval("probe.safe") is True
+    assert rt.eval("probe.runs") == 1
+    assert rt.eval("probe.own") == "its own" and rt.eval("probe.no") is False and rt.eval("probe.gone") is None
+
+
+def test_the_ways_to_name_a_file(fake_pack):
+    """As in Overlunky's lua_require.cpp: a folder stands for the init.lua in it, `.lua` at the end is left out, slashes are as good as
+    dots, and a colon is a dot in a folder's name."""
+    fake_pack("main.lua", """
+        probe.folder, probe.ending, probe.slash = require("lib.things"), require("lib.one.lua"), require("lib/one")
+        probe.colon, probe.both = require("v1:2.one"), require("lib.both")
+    """)
+    fake_pack("lib/things/init.lua", "return 'the folder'")
+    fake_pack("lib/one.lua", "probe.runs = (probe.runs or 0) + 1 return 'one'")
+    fake_pack("v1.2/one.lua", "return 'with a dot'")
+    fake_pack("lib/both.lua", "return 'the file'")
+    fake_pack("lib/both/init.lua", "return 'the folder of the same name'")
+    rt = runtime()
+    rt.execute("probe = {}")
+    report = rt.eval("ModHost.host")("fake.mod")
+    assert report["ok"] is True, report["err"]
+    assert rt.eval("probe.folder") == "the folder"
+    assert rt.eval("probe.ending") == rt.eval("probe.slash") == "one" and rt.eval("probe.runs") == 1
+    assert rt.eval("probe.colon") == "with a dot" and rt.eval("probe.both") == "the file"
+    assert len(report["missingModules"]) == 0
+
+
+def test_what_is_next_to_the_file_that_asks_comes_first(fake_pack):
+    """Also when it asks long after it was loaded, out of one of its functions, and whoever has called that."""
+    fake_pack("main.lua", """
+        local lib = require("lib.asks")
+        probe.now, probe.here = lib.now, require("names")
+        later = function() return lib.later(), require("names") end
+    """)
+    fake_pack("names.lua", "return 'of the mod'")
+    fake_pack("lib/names.lua", "return 'of the library'")
+    fake_pack("lib/late.lua", "return 'only of the library'")
+    fake_pack("lib/asks.lua", """
+        return { now = require("names"), later = function()
+            local names, late = require("names"), require("late")
+            return names .. ", " .. late
+        end }
+    """)
+    rt = runtime()
+    rt.execute("probe = {}")
+    report = rt.eval("ModHost.host")("fake.mod")
+    assert report["ok"] is True, report["err"]
+    assert rt.eval("probe.now") == "of the library" and rt.eval("probe.here") == "of the mod"
+    assert report["env"]["later"]() == ("of the library, only of the library", "of the mod")
+
+
+def test_a_library_of_lua_is_no_file(fake_pack):
+    fake_pack("main.lua", "probe.math, probe.string = require('math') == math, require('string').upper('a')")
+    rt = runtime()
+    rt.execute("probe = {}")
+    report = rt.eval("ModHost.host")("fake.mod")
+    assert report["ok"] is True, report["err"]
+    assert rt.eval("probe.math") is True and rt.eval("probe.string") == "A" and len(report["missingModules"]) == 0
+
+
+@pytest.mark.parametrize("unsafe", [True, False])
+def test_only_an_unsafe_mod_finds_what_is_in_the_games_folder(fake_pack, tmp_path, unsafe):
+    (tmp_path / "shared.lua").write_text("return 'in the folder of the game'", encoding="utf-8")
+    fake_pack("main.lua", "meta = { unsafe = %s } probe.shared = require('shared')" % str(unsafe).lower())
+    rt = runtime()
+    rt.execute("probe = {}")
+    report = rt.eval("ModHost.host")("fake.mod")
+    assert report["ok"] is True, report["err"]
+    assert rt.eval("probe.shared") == ("in the folder of the game" if unsafe else None)
+
+
+def test_a_missing_file_is_named_once_whoever_asks_for_it(fake_pack):
+    fake_pack("main.lua", "require('gone') require('lib.asks') require('gone')")
+    fake_pack("lib/asks.lua", "require('gone')")
+    rt = runtime()
+    report = rt.eval("ModHost.host")("fake.mod")
+    assert [str(v) for v in report["missingModules"].values()] == ["gone"]
+
+
 def test_an_error_names_the_mods_own_file(fake_pack):
     """`load(src, "@path")` so a traceback reads as the mod's file and line."""
     fake_pack("main.lua", """
@@ -365,6 +547,21 @@ def test_live_mode_forwards_registrations_to_the_engine(fake_pack):
     assert len(report["callbacks"]) == 2
 
 
+def test_what_a_mod_registers_later_is_not_kept(fake_pack):
+    """A mod that sets a timer in every frame of a level made our list longer by one each time, for as long as the game ran: about 30 MB in an
+    hour. The list is for the one line in the log that says how the mod was loaded. After that they are only counted (dev135)."""
+    fake_pack("main.lua", """
+        set_callback(function() end, ON.GAMEFRAME)
+        function later() return set_callback(function() end, ON.LEVEL) end
+    """)
+    rt = runtime()
+    report = rt.eval("ModHost.host")("fake.mod", rt.table_from({"inert": False}))
+    rt.globals().env = report["env"]
+    rt.execute("for _ = 1, 500 do env.clear_callback(env.later()) end")
+    assert int(rt.eval("engineCalls")) == 501, "the engine never saw them"
+    assert len(report["callbacks"]) == 1
+
+
 def test_live_mode_hands_back_the_engines_own_callback_id(fake_pack):
     """A mod that keeps the id to clear the callback later must get the real one."""
     fake_pack("main.lua", """
@@ -419,6 +616,14 @@ def test_blank_lines_in_the_flag_file_are_not_packs(tmp_path, monkeypatch):
     rt = runtime(pack_root=str(tmp_path).replace(chr(92), "/"))
     got = [str(v) for v in rt.eval("ModHost.requestedPacks()").values()]
     assert got == ["mod.a", "mod.b"]
+
+
+def test_a_comma_in_a_name_is_part_of_it(tmp_path, monkeypatch):
+    """It was two mods until dev133, and neither is there."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "mo_host.on").write_text("Skies, seas and more\r\nmod.b\r\n", encoding="utf-8", newline="")
+    rt = runtime(pack_root=str(tmp_path).replace(chr(92), "/"))
+    assert [str(v) for v in rt.eval("ModHost.requestedPacks()").values()] == ["Skies, seas and more", "mod.b"]
 
 
 def test_our_own_block_is_detected_by_its_marker(fake_pack):
@@ -758,7 +963,7 @@ def test_an_id_cannot_be_cleared_twice(fake_pack):
     rt = runtime()
     report = rt.eval("ModHost.host")("fake.mod", rt.table_from({"inert": False}))
     assert len([v for v in rt.eval("cleared").values()]) == 1
-    assert int(report["refused"]) == 1
+    assert int(report["refused"]) == 0, "nothing was lost by it, so nothing is said (dev121)"
 
 
 def test_the_refusal_is_counted_in_the_summary(fake_pack):
@@ -866,7 +1071,7 @@ def test_determinism_is_installed_by_default(fake_pack, tmp_path):
 
 def test_the_flag_file_runs_a_mod_on_the_raw_primitives(fake_pack, tmp_path):
     """Four primitives are rewritten under every hosted mod (pairs, math.random,
-    get_frame/get_ms, the ON.FRAME remap). When one of them breaks a mod there is
+    get_frame/get_ms, the order of its callbacks). When one of them breaks a mod there is
     otherwise no way to tell that apart from the host plumbing without editing
     source and relaunching. The switch has to be a FILE for the same reason
     mo_host.on is one: a mod that kills the game must be recoverable without it."""
@@ -1030,6 +1235,53 @@ def test_the_flag_sends_hosted_callbacks_to_the_engine_raw(fake_pack, tmp_path):
     assert int(rt.eval("wrapped")) == 0, "a wrapper was applied despite mo_nowrap.on"
 
 
+KEEPS = """
+set_callback(function(context, more) loaded[#loaded + 1] = NAME .. ":" .. context:load() .. ":" .. tostring(more) end, ON.LOAD)
+set_callback(function(context) context:save(NAME .. " has got on") end, ON.SAVE)
+set_callback(function(context) loaded[#loaded + 1] = NAME .. ":" .. tostring(context) end, ON.LEVEL)
+"""
+
+
+@pytest.mark.parametrize("wrapped", [True, False])
+@pytest.mark.parametrize("own", [True, False])
+def test_each_mod_loads_and_saves_a_text_of_its_own(monkeypatch, tmp_path, wrapped, own):
+    """The engine hands a script the one `save.dat` of its folder, which is ours for every hosted mod. So in place of that they
+    get what src/saveShare.lua has for each (`own`), wrapped or not. Only at these two events."""
+    monkeypatch.chdir(tmp_path)
+    for name in ("one", "two"):
+        folder = tmp_path / "Mods" / "Packs" / name
+        folder.mkdir(parents=True)
+        (folder / "main.lua").write_text(KEEPS.replace("NAME", '"%s"' % name), encoding="utf-8")
+    if not wrapped:
+        (tmp_path / "mo_nowrap.on").write_text("", encoding="utf-8")
+    rt = runtime(pack_root=str(tmp_path).replace(chr(92), "/"))
+    rt.execute("""
+        ON.LOAD, ON.SAVE, loaded, saved, fired = 107, 106, {}, {}, {}
+        set_callback = function(fn, id) nextId = nextId + 1 fired[#fired + 1] = { fn = fn, id = id } return nextId end
+        Callbacks = { rawSetCallback = set_callback, hosted = function(fn) return function(...) return fn(...) end end,
+            depth = function() return 0 end }
+        engine = { load = function() return "of all" end, save = function(_, text) saved[#saved + 1] = "engine:" .. text end }
+        function fire(id, ...) for _, one in ipairs(fired) do if one.id == id then one.fn(...) end end end""")
+    rt.execute(MOD_HOST)    # it looks at ON as it is loaded
+    if own:
+        rt.execute("""SaveShare = { context = function(mod, event)
+            if event == ON.LOAD then return { load = function() return "of " .. mod end } end
+            if event == ON.SAVE then return { save = function(_, text) saved[#saved + 1] = mod .. ":" .. text end } end
+        end }""")
+    for name in ("one", "two"):
+        report = rt.eval("ModHost.host")(name, rt.table_from({"inert": False, "expose": rt.eval("{ 'loaded' }")}))
+        assert report["ok"] is True, report["err"]
+    rt.execute("fire(ON.LOAD, engine, 7); fire(ON.SAVE, engine); fire(ON.LEVEL)")
+    has = {name: "of " + name if own else "of all" for name in ("one", "two")}
+    at = {name: name if own else "engine" for name in ("one", "two")}
+    assert [str(v) for v in rt.eval("loaded").values()] == ["one:%s:7" % has["one"], "two:%s:7" % has["two"], "one:nil", "two:nil"]
+    assert [str(v) for v in rt.eval("saved").values()] == [at["one"] + ":one has got on", at["two"] + ":two has got on"]
+    # and what one of them has can be given to it again, or to all
+    rt.execute("loaded = {}")
+    assert int(rt.eval("ModHost.reloadSaveData('two')")) == (1 if own else 0)
+    assert int(rt.eval("ModHost.reloadSaveData()")) == (2 if own else 0)
+
+
 def test_the_raw_flag_says_so_out_loud(fake_pack, tmp_path):
     (tmp_path / "mo_nowrap.on").write_text("", encoding="utf-8")
     fake_pack("main.lua", "")
@@ -1039,66 +1291,22 @@ def test_the_raw_flag_says_so_out_loud(fake_pack, tmp_path):
     assert any("mo_nowrap.on" in line for line in printed), printed
 
 
-def test_the_probe_returns_nothing_by_default(fake_pack, tmp_path):
-    """A probe that answers a callback the engine consumes is not a probe."""
+@pytest.mark.parametrize("word", [None, "", "restore", "sameids", "grow", "typo-here"])
+def test_the_probe_returns_nothing(fake_pack, tmp_path, word):
+    """A probe that answers a callback the engine consumes is not a probe. (Until dev135 it did with mo_nojournalpages.on: the
+    workaround was in here, and which of two callbacks the engine asks last is not fixed.)"""
+    if word is not None:
+        (tmp_path / "mo_nojournalpages.on").write_text(word, encoding="utf-8")
     rt = runtime(pack_root=str(tmp_path).replace(chr(92), "/"))
     rt.execute("DesyncLog = { tracing = function() return true end, traceNote = function() end,"
                " frameMark = function() end, frameDone = function() end }")
     rt.execute("ON.POST_LOAD_JOURNAL_CHAPTER = 139")
-    rt.execute("""
-fns = {}
-local realSet = set_callback
-function set_callback(fn, id) fns[id] = fn return realSet(fn, id) end
-""")
+    rt.execute(CAPTURE_SET_CALLBACK)
     rt.eval("ModHost.installJournalProbe")()
     chapter = rt.eval("fns")[139]
-    assert chapter(8, rt.table_from([2, 3, 4])) is None
-
-
-def test_the_flag_makes_the_probe_restore_the_engines_page_list(fake_pack, tmp_path):
-    """hdmod replaces the story chapter's 8 real pages with 20 fabricated ones and
-    draws them itself. The engine dies right after accepting that, and it is the last
-    thing in the path assumed rather than tested."""
-    # "restore" spelled out: an EMPTY flag means `sameids` as of dev59, because a
-    # player creating this file to stop the crash was getting the experiment's
-    # non-crashing control and a journal full of vanilla pages.
-    (tmp_path / "mo_nojournalpages.on").write_text("restore", encoding="utf-8")
-    rt = runtime(pack_root=str(tmp_path).replace(chr(92), "/"))
-    rt.execute("noted = {}")
-    rt.execute("DesyncLog = { tracing = function() return true end,"
-               " traceNote = function(fmt, a, b) noted[#noted + 1] = tostring(a) end,"
-               " frameMark = function() end, frameDone = function() end }")
-    rt.execute("ON.POST_LOAD_JOURNAL_CHAPTER = 139")
-    rt.execute("""
-fns = {}
-local realSet = set_callback
-function set_callback(fn, id) fns[id] = fn return realSet(fn, id) end
-""")
-    rt.eval("ModHost.installJournalProbe")()
-    out = rt.eval("fns")[139](8, rt.table_from([2, 3, 4, 5]))
-    assert out is not None, "the engine's page list was not restored"
-    assert [int(v) for v in out.values()] == [2, 3, 4, 5]
-
-
-def test_the_restore_is_a_copy_not_the_engines_own_table(fake_pack, tmp_path):
-    """Handing the engine back the very object it passed in is a different thing
-    from handing it an equal list, and not one worth finding out about the hard way."""
-    (tmp_path / "mo_nojournalpages.on").write_text("restore", encoding="utf-8")
-    rt = runtime(pack_root=str(tmp_path).replace(chr(92), "/"))
-    rt.execute("DesyncLog = { tracing = function() return true end, traceNote = function() end,"
-               " frameMark = function() end, frameDone = function() end }")
-    rt.execute("ON.POST_LOAD_JOURNAL_CHAPTER = 139")
-    rt.execute("""
-fns = {}
-local realSet = set_callback
-function set_callback(fn, id) fns[id] = fn return realSet(fn, id) end
-incoming = {7, 8}
-returned = nil
-""")
-    rt.eval("ModHost.installJournalProbe")()
-    rt.execute("returned = fns[139](8, incoming)")
-    assert rt.eval("returned ~= incoming") is True
-    assert [int(v) for v in rt.eval("returned").values()] == [7, 8]
+    for page in (6, 10):
+        rt.execute("ModHost.pendingJournalOpen = { chapter = 8, page = %d }" % page)
+        assert chapter(8, rt.table_from([2, 3, 4])) is None
 
 
 CAPTURE_SET_CALLBACK = """
@@ -1108,193 +1316,149 @@ function set_callback(fn, id) fns[id] = fn return realSet(fn, id) end
 """
 
 
-def _probe_with_flag(tmp_path, body):
-    """Install the probe with mo_nojournalpages.on holding `body`."""
-    (tmp_path / "mo_nojournalpages.on").write_text(body, encoding="utf-8")
-    rt = T_runtime(str(tmp_path).replace(chr(92), "/"))
-    rt.execute("DesyncLog = { tracing = function() return true end, traceNote = function() end,"
-               " frameMark = function() end, frameDone = function() end }")
+# ------------------------------------------------- a mod's own list of journal pages
+#
+# hdmod replaces the story chapter's 8 real pages with fabricated ones and draws them itself: 20 in the camp, 8, 12, 16 and 20 in its
+# tutorial. In the real game more than 8 closed it at once, 8 never did (HANDOFF.md, section 2). What the engine is handed for what a
+# mod returns is here, one chapter load at a time. A whole journal with a game around it is in tests/test_custom_journal.py.
+
+
+BOOK = """
+many = 20
+set_callback(function(chapter, pages)
+    if chapter == 8 or chapter == 5 then
+        local list = {}
+        for i = 1, many do list[i] = 600 + i end
+        returned = many > 0 and list or nil
+        return returned
+    end
+end, ON.POST_LOAD_JOURNAL_CHAPTER)
+"""
+
+
+def _hosted_book(tmp_path, fake_pack, word=None, engine=""):
+    """A mod with pages of its own, hosted. `word` is what mo_nojournalpages.on says, if it is there."""
+    if word is not None:
+        (tmp_path / "mo_nojournalpages.on").write_text(word, encoding="utf-8")
+    fake_pack("main.lua", BOOK)
+    rt = runtime(pack_root=str(tmp_path).replace(chr(92), "/"))
     rt.execute("ON.POST_LOAD_JOURNAL_CHAPTER = 139")
     rt.execute(CAPTURE_SET_CALLBACK)
-    rt.eval("ModHost.installJournalProbe")()
-    return rt
+    rt.execute(engine)
+    report = rt.eval("ModHost.host")("fake.mod", rt.table_from({"inert": False}))
+    assert report["ok"] is True, report["err"]
+    return rt, rt.eval("ModHost.envFor")("fake.mod")
 
 
-T_runtime = runtime
+def _load(rt, chapter, engine_pages=range(2, 10)):
+    """The engine loads a chapter: what it is handed, or None."""
+    rt.execute("incoming = {%s} res = fns[139](%d, incoming)" % (", ".join(str(p) for p in engine_pages), chapter))
+    res = rt.eval("res")
+    return None if res is None else [int(v) for v in res.values()]
 
 
-def test_sameids_keeps_the_count_and_moves_the_ids(tmp_path, fake_pack):
-    """If this crashes in the game, the ID RANGE is what the engine cannot take."""
-    rt = _probe_with_flag(tmp_path, "sameids")
-    rt.execute("res = fns[139](8, {2, 3, 4, 5, 6, 7, 8, 9})")
-    got = [int(v) for v in rt.eval("res").values()]
-    assert got == [601, 602, 603, 604, 605, 606, 607, 608]
+def _open_and_load(rt, open_chapter, open_page, load_chapter, engine_pages=range(2, 10)):
+    """Simulate show_journal(open_chapter, open_page) loading `load_chapter`."""
+    rt.execute("ModHost.pendingJournalOpen = { chapter = %d, page = %d }" % (open_chapter, open_page))
+    res = _load(rt, load_chapter, engine_pages)
+    rt.execute("ModHost.pendingJournalOpen = nil")
+    return res
 
 
-def test_grow_keeps_the_ids_and_moves_the_count(tmp_path, fake_pack):
-    """If this crashes instead, GROWING the page vector is what does it."""
-    rt = _probe_with_flag(tmp_path, "grow")
-    rt.execute("res = fns[139](8, {2, 3, 4, 5, 6, 7, 8, 9})")
-    got = [int(v) for v in rt.eval("res").values()]
-    assert len(got) == 20
-    assert set(got) <= {2, 3, 4, 5, 6, 7, 8, 9}, got
+@pytest.mark.parametrize("word", [None, "", "sameids", "typo-here"])
+def test_the_engine_gets_as_many_pages_as_it_has_built(tmp_path, fake_pack, word):
+    """By itself: until dev135 this took a mo_nojournalpages.on. An EMPTY one meant `sameids` as of dev59, because a player creating the
+    file to stop the crash was getting the engine's own list and a journal full of vanilla pages. Such a file may still be there, and it
+    must not take anything away. Nor may a typo in it run an experiment."""
+    rt, _ = _hosted_book(tmp_path, fake_pack, word)
+    assert _load(rt, 8) == list(range(601, 609))
 
 
-def test_an_empty_flag_means_sameids_not_the_control(tmp_path, fake_pack):
-    """REVERSED in dev59, on evidence this test predates.
-
-    It used to assert the control stayed the default, so that a stale flag file could
-    not silently become a different experiment. A real capture showed the cost of
-    that: HANDOFF.md tells a player to create this file to stop the crash, they
-    created it empty, and got `restore` -- the engine's own list. The crash stopped
-    and the journal silently showed VANILLA pages instead of hdmod's.
-
-    The stale-file worry is answered without paying that: every chapter logs
-    `mode=...`, so which experiment ran is never a guess. `restore` stays available
-    by writing it in, and the test above does exactly that."""
-    rt = _probe_with_flag(tmp_path, "")
-    rt.execute("res = fns[139](8, {2, 3, 4, 5})")
-    assert [int(v) for v in rt.eval("res").values()] == [601, 602, 603, 604]
+def test_restore_hands_back_the_engines_own_pages(tmp_path, fake_pack):
+    """The one word that still does something: the control, with none of the mod's pages."""
+    rt, _ = _hosted_book(tmp_path, fake_pack, "restore")
+    assert _load(rt, 8) == [2, 3, 4, 5, 6, 7, 8, 9]
+    # Handing the engine back the very object it passed in is a different thing from handing it an equal list, and not one worth finding
+    # out about the hard way.
+    assert rt.eval("res ~= incoming") is True
 
 
-def test_an_unknown_mode_still_falls_back_to_restore(tmp_path, fake_pack):
-    """A TYPO must not silently run an experiment: falling back to the engine's own
-    list is the one mode that changes nothing."""
-    rt = _probe_with_flag(tmp_path, "typo-here")
-    rt.execute("res = fns[139](8, {2, 3, 4, 5})")
-    assert [int(v) for v in rt.eval("res").values()] == [2, 3, 4, 5]
+def test_grow_is_no_experiment_any_more(tmp_path, fake_pack):
+    """It handed the engine 20 of its own ids, to see whether growing the list was what closed the game. It was."""
+    rt, _ = _hosted_book(tmp_path, fake_pack, "grow")
+    assert _load(rt, 8) == list(range(601, 609))
 
 
 # ---------------------------------------- never clamp below the page being opened
 #
 # Overlunky's show_journal (src/game_api/screen.cpp) ends with
 #     journal_ui->current_page = page; journal_ui->flipping_to_page = page;
-# and no check against the chapter's page count. The workaround clamps hdmod's story
-# chapter to the engine's 8 pages, and hdmod's tutorial opens page 10 on level 2 --
-# an index off the end of an 8-entry vector, and the reported "first floor fine,
-# crashed on the next one". Level 1 opens at 6, which is why it always survived.
+# and no check against the chapter's page count. hdmod's tutorial opens page 10 on level 2 -- an index off the end of the engine's 8
+# entries, and the reported "first floor fine, crashed on the next one" of dev60. Level 1 opens at 6, which is why it always survived.
 
 
-def _open_and_load(rt, open_chapter, open_page, load_chapter, engine_pages):
-    """Simulate show_journal(open_chapter, open_page) loading `load_chapter`."""
-    rt.execute("ModHost.pendingJournalOpen = { chapter = %d, page = %d }"
-               % (open_chapter, open_page))
-    rt.execute("res = fns[139](%d, {%s})" % (
-        load_chapter, ", ".join(str(p) for p in engine_pages)))
-    rt.execute("ModHost.pendingJournalOpen = nil")
-    return rt.eval("res")
+@pytest.mark.parametrize("many, page", [(12, 10), (16, 14), (20, 18)])
+def test_the_later_floors_of_the_tutorial_get_the_pages_that_are_read_there(tmp_path, fake_pack, many, page):
+    """Exactly as many as the engine built, with the opened pair at 5 and 6 of them. That is where level 1 opens in the engine's own 8,
+    which the owner has seen working, and with both pairs of the floor in it nothing has to move while it is read."""
+    rt, env = _hosted_book(tmp_path, fake_pack)
+    env["many"] = many
+    got = _open_and_load(rt, 8, page, 8)
+    assert got == list(range(600 + many - 7, 601 + many)), got
+    offset = int(rt.eval("ModHost.journalWindow.offset"))
+    assert page - offset == 6
+    assert offset % 2 == 0, "an odd offset would put every page on the wrong side"
 
 
-def test_tutorial_level_2_gets_a_window_not_a_longer_list(tmp_path, fake_pack):
-    """Opening page 10 against an engine list of 8. dev61 let hdmod's 12-page list
-    through to reach it -- and growing the list is the hosted crash (captured: the
-    game died straight after `NOT overriding -- the mod is opening page 10`). The
-    engine must get exactly as many pages as it built, and they must be the story
-    entries being shown."""
-    rt = _probe_with_flag(tmp_path, "sameids")
-    res = _open_and_load(rt, 8, 10, 8, range(2, 10))
-    got = [int(v) for v in res.values()]
-    assert len(got) == 8, "the list grew: %r" % got
-    assert got == list(range(609, 617)), got
-    assert int(rt.eval("ModHost.journalWindow.offset")) == 8
+@pytest.mark.parametrize("page", range(2, 21))
+def test_the_window_never_grows_the_list_and_has_the_opened_page(tmp_path, fake_pack, page):
+    """Whatever page is opened: the count is the engine's own, the engine alternates left and right down the list as the mod means it, and
+    current_page, which is set to (page - offset), lands on one that is there."""
+    rt, _ = _hosted_book(tmp_path, fake_pack)
+    got = _open_and_load(rt, 8, page, 8)
+    offset = int(rt.eval("ModHost.journalWindow.offset"))
+    assert got == list(range(601 + offset, 609 + offset))
+    assert offset % 2 == 0
+    assert 2 <= page - offset <= 8
 
 
-def test_every_later_tutorial_page_gets_a_window(tmp_path, fake_pack):
-    """Level 3 opens 14 and the post-tutorial story opens 18."""
-    for page, first in ((14, 613), (18, 617)):
-        rt = _probe_with_flag(tmp_path, "sameids")
-        got = [int(v) for v in _open_and_load(rt, 8, page, 8, range(2, 10)).values()]
-        assert len(got) == 8 and got[0] == first, (page, got)
+def test_any_other_chapter_past_the_end_gets_one_too(tmp_path, fake_pack):
+    """Until dev135 the numbers of one mod's story were built in, and in any other chapter the mod's longer list went through."""
+    rt, env = _hosted_book(tmp_path, fake_pack)
+    env["many"] = 60
+    got = _open_and_load(rt, 5, 40, 5, range(2, 12))
+    offset = int(rt.eval("ModHost.journalWindow.offset"))
+    assert got == list(range(601 + offset, 611 + offset))
+    assert 2 <= 40 - offset <= 10 and offset % 2 == 0
 
 
-def test_the_window_never_grows_the_list(tmp_path, fake_pack):
-    """Whatever page is opened, the count is the engine's own."""
-    for page in (10, 12, 14, 16, 18, 20):
-        rt = _probe_with_flag(tmp_path, "sameids")
-        res = _open_and_load(rt, 8, page, 8, range(2, 10))
-        assert len(list(res.values())) == 8, page
-
-
-def test_the_window_keeps_left_and_right_pages_on_their_sides(tmp_path, fake_pack):
-    """The engine alternates left/right down the list. An odd offset would put every
-    page on the wrong side."""
-    for page in (10, 11, 14, 18):
-        rt = _probe_with_flag(tmp_path, "sameids")
-        _open_and_load(rt, 8, page, 8, range(2, 10))
-        assert int(rt.eval("ModHost.journalWindow.offset")) % 2 == 0, page
-
-
-def test_the_opened_page_is_inside_the_window(tmp_path, fake_pack):
-    """current_page is set to (page - offset) and must land on 1..engine count."""
-    for page in (10, 14, 18):
-        rt = _probe_with_flag(tmp_path, "sameids")
-        _open_and_load(rt, 8, page, 8, range(2, 10))
-        offset = int(rt.eval("ModHost.journalWindow.offset"))
-        assert 1 <= page - offset <= 8, (page, offset)
-
-
-def test_a_non_story_chapter_past_the_end_is_never_clamped(tmp_path, fake_pack):
-    """No window is defined for it, and every clamp returns the engine's count --
-    a certain index off the end. The mod's own list must stand."""
-    rt = _probe_with_flag(tmp_path, "sameids")
-    assert _open_and_load(rt, 5, 40, 5, range(2, 12)) is None
-
-
-def test_a_window_is_dropped_by_the_next_chapter_load(tmp_path, fake_pack):
+def test_a_window_is_replaced_by_the_next_chapter_load(tmp_path, fake_pack):
     """Opening the journal from the menu afterwards must not inherit an old offset."""
-    rt = _probe_with_flag(tmp_path, "sameids")
-    _open_and_load(rt, 8, 10, 8, range(2, 10))
-    rt.execute("res = fns[139](8, {2, 3, 4, 5, 6, 7, 8, 9})")
+    rt, env = _hosted_book(tmp_path, fake_pack)
+    _open_and_load(rt, 8, 18, 8)
+    assert int(rt.eval("ModHost.journalWindow.offset")) == 12
+    assert _load(rt, 8) == list(range(601, 609))
+    assert int(rt.eval("ModHost.journalWindow.offset")) == 0
+    env["many"] = 8
+    _load(rt, 8)
     assert rt.eval("ModHost.journalWindow") is None
 
 
-def test_tutorial_level_1_is_still_clamped(tmp_path, fake_pack):
-    """Page 6 fits in the engine's 8, so the workaround still applies -- which is
-    what keeps the camp's growth crash away."""
-    rt = _probe_with_flag(tmp_path, "sameids")
-    res = _open_and_load(rt, 8, 6, 8, range(2, 10))
-    assert [int(v) for v in res.values()] == list(range(601, 609))
-
-
-def test_the_last_page_that_fits_is_still_clamped(tmp_path, fake_pack):
-    """Page 8 of 8 is in range; only beyond the end is not."""
-    rt = _probe_with_flag(tmp_path, "sameids")
-    res = _open_and_load(rt, 8, 8, 8, range(2, 10))
-    assert res is not None and len(list(res.values())) == 8
-
-
-def test_a_journal_opened_from_the_menu_is_still_clamped(tmp_path, fake_pack):
-    """No show_journal in flight: nothing says a later page is wanted, so the
-    behaviour is exactly what it was."""
-    rt = _probe_with_flag(tmp_path, "sameids")
-    rt.execute("ModHost.pendingJournalOpen = nil")
-    rt.execute("res = fns[139](8, {2, 3, 4, 5, 6, 7, 8, 9})")
-    assert [int(v) for v in rt.eval("res").values()] == list(range(601, 609))
+def test_tutorial_level_1_goes_through_as_the_mod_gave_it(tmp_path, fake_pack):
+    """8 pages for 8, opened at 6: the mod's own table, and nothing to convert."""
+    rt, env = _hosted_book(tmp_path, fake_pack)
+    env["many"] = 8
+    assert _open_and_load(rt, 8, 6, 8) == list(range(601, 609))
+    assert rt.eval("rawequal")(rt.eval("res"), env["returned"]) is True
+    assert rt.eval("ModHost.journalWindow") is None
 
 
 def test_the_menu_chapter_loaded_on_the_way_is_not_confused_for_it(tmp_path, fake_pack):
-    """show_journal(STORY, 10) on a closed journal opens chapter 2 first. Chapter 2
-    is not the one being opened at page 10, so it is handled normally."""
-    rt = _probe_with_flag(tmp_path, "sameids")
-    rt.execute("ModHost.pendingJournalOpen = { chapter = 8, page = 10 }")
-    rt.execute("res = fns[139](2, {})")
-    rt.execute("ModHost.pendingJournalOpen = nil")
-    # the engine's own (empty) list, copied -- not a pass-through decision
-    assert rt.eval("res") is not None
-
-
-def test_without_the_flag_nothing_is_overridden_either_way(tmp_path, fake_pack):
-    """The pass-through only narrows the workaround; it never adds an override."""
-    (tmp_path / "mo_journalprobe.on").write_text("", encoding="utf-8")
-    rt = T_runtime(str(tmp_path).replace(chr(92), "/"))
-    rt.execute("DesyncLog = { tracing = function() return false end,"
-               " traceNote = function() end,"
-               " frameMark = function() end, frameDone = function() end }")
-    rt.execute("ON.POST_LOAD_JOURNAL_CHAPTER = 139")
-    rt.execute(CAPTURE_SET_CALLBACK)
-    rt.eval("ModHost.installJournalProbe")()
-    for page in (6, 10):
-        assert _open_and_load(rt, 8, page, 8, range(2, 10)) is None
+    """show_journal(STORY, 10) on a closed journal opens chapter 2 first. Chapter 2 is not the one being opened at page 10, and the mod
+    returns nothing for it: neither do we, so the engine keeps its own."""
+    rt, _ = _hosted_book(tmp_path, fake_pack)
+    assert _open_and_load(rt, 8, 10, 2, []) is None
+    assert rt.eval("ModHost.journalWindow") is None
 
 
 # -------------------------------------------------------- the show_journal wrapper
@@ -1356,12 +1520,25 @@ def test_inert_hosting_does_not_wrap_it(fake_pack):
     assert rt.eval("rawget")(env, "show_journal") is None
 
 
-# --------------------------------------- the invariant the clamp's safety rests on
+# ------------------------------------------------- what the tutorial's safety rests on
 
 
-def test_every_hdmod_lock_that_opens_within_8_also_ends_within_8():
-    """Clamping is only safe for a lock whose WHOLE range fits, not just its first
-    page. Read from hdmod's own source so a future lock cannot quietly break it."""
+def _holds_all_of(tmp_path, fake_pack, start, count, many):
+    """Are all the pages of a lock (start to start + count - 1) in the window that its first pair is opened with?"""
+    rt, env = _hosted_book(tmp_path, fake_pack)
+    env["many"] = many
+    got = _open_and_load(rt, 8, start + 1, 8)      # schedule_story_on_fade_in: page_number + 1
+    return set(range(600 + start, 600 + start + count)) <= set(got)
+
+
+@pytest.mark.parametrize("start, count, many", [(1, 4, 20), (1, 8, 20), (5, 4, 8), (9, 4, 12), (13, 4, 16), (17, 4, 20)])
+def test_the_window_has_every_page_that_the_reader_is_held_in(tmp_path, fake_pack, start, count, many):
+    """hdmod's six locks, as they were read from its source in dev61: whoever is held in one never comes to a page that is not there."""
+    assert _holds_all_of(tmp_path, fake_pack, start, count, many)
+
+
+def test_every_lock_of_the_installed_hdmod_fits_its_window(tmp_path, fake_pack):
+    """Read from hdmod's own source so a future lock cannot quietly break it."""
     import re
     src_path = PACK.parent / "fyi.hdmod" / "lib" / "journal" / "hdmod_journal.lua"
     if not src_path.exists():
@@ -1370,24 +1547,16 @@ def test_every_hdmod_lock_that_opens_within_8_also_ends_within_8():
     locks = [(int(s), int(c)) for s, c in
              re.findall(r"start\s*=\s*(\d+)\s*,\s*count\s*=\s*(\d+)", src)]
     assert locks, "no story locks found -- the pattern no longer matches hdmod"
-    engine_count = 8
     for start, count in locks:
-        opens_at = start + 1          # schedule_story_on_fade_in: page_number + 1
-        ends_at = start + count - 1
-        if opens_at <= engine_count:
-            assert ends_at <= engine_count, (
-                "lock {start=%d, count=%d} opens within the engine's %d pages but"
-                " ends at %d: the clamp would cut it short"
-                % (start, count, engine_count, ends_at))
+        for many in {max(start + count - 1, 8), 20}:
+            assert _holds_all_of(tmp_path, fake_pack, start, count, many), (start, count, many)
 
 
 # ------------------------------------------- the window, end to end: engine + mod
 #
-# Overlunky's show_journal writes the FULL story page into current_page and
-# flipping_to_page. With a window in force that is past the end of the engine's 8
-# pages, so the wrapper corrects it to the window position before the engine runs
-# a frame -- and hdmod, whose story lock reads flipping_to_page in full numbering,
-# is handed the value with the offset added back.
+# Overlunky's show_journal writes the page of the mod's list into current_page and flipping_to_page. With a window in force that can
+# be past the end of the engine's 8 pages, so the wrapper corrects it to the window position before the engine runs a frame -- and
+# hdmod, whose story lock reads flipping_to_page in full numbering, is handed the value with the offset added back.
 
 
 ENGINE_JOURNAL = """
@@ -1399,16 +1568,14 @@ game_manager = {
     game_props = { input_menu = 0 },
 }
 function JournalUI() return game_manager.journal_ui end
--- Overlunky's show_journal, as far as it matters here: load the chapter (which is
--- where the probe decides on a window) and then write the page, unchecked.
-loadWindow = nil
+-- Overlunky's show_journal, as far as it matters here: load the chapter (which is where the mod says its pages and the window is
+-- decided) and then write the page, unchecked.
 function show_journal(chapter, page)
     local ui = game_manager.journal_ui
     ui.state = 1
     ui.chapter_shown = chapter
-    if loadWindow ~= nil then
-        ModHost.journalWindow = { chapter = chapter, offset = loadWindow,
-                                  token = ModHost.pendingJournalOpen }
+    if fns[139] ~= nil then
+        given = fns[139](chapter, { 2, 3, 4, 5, 6, 7, 8, 9 })
     end
     ui.current_page = page
     ui.flipping_to_page = page
@@ -1416,48 +1583,46 @@ end
 """
 
 
-def _windowed_mod(tmp_path, fake_pack, flag=True):
-    if flag:
-        (tmp_path / "mo_nojournalpages.on").write_text("sameids", encoding="utf-8")
-    fake_pack("main.lua", "")
-    rt = runtime(pack_root=str(tmp_path).replace(chr(92), "/"))
-    rt.execute(ENGINE_JOURNAL)
-    report = rt.eval("ModHost.host")("fake.mod", rt.table_from({"inert": False}))
-    assert report["ok"] is True, report["err"]
-    return rt, rt.eval("ModHost.envFor")("fake.mod")
+def _windowed_mod(tmp_path, fake_pack, many):
+    """hdmod's story with so many pages in it, in a journal that has 8."""
+    rt, env = _hosted_book(tmp_path, fake_pack, engine=ENGINE_JOURNAL)
+    env["many"] = many
+    return rt, env
 
 
 def test_the_engine_is_pointed_inside_the_window(tmp_path, fake_pack):
-    """Level 2: show_journal(STORY, 10) with offset 8 must leave the ENGINE at page
-    2 of its 8 -- not 10, which is the out-of-bounds index that crashed."""
-    rt, env = _windowed_mod(tmp_path, fake_pack)
-    rt.execute("loadWindow = 8")
+    """Level 2: show_journal(STORY, 10) with 12 pages must leave the ENGINE at page 6 of its 8 -- not 10, which is the out-of-bounds
+    index that crashed."""
+    rt, env = _windowed_mod(tmp_path, fake_pack, 12)
     env["show_journal"](8, 10)
-    assert int(rt.eval("game_manager.journal_ui.current_page")) == 2
-    assert int(rt.eval("game_manager.journal_ui.flipping_to_page")) == 2
+    assert [int(v) for v in rt.eval("given").values()] == list(range(605, 613))
+    assert int(rt.eval("game_manager.journal_ui.current_page")) == 6
+    assert int(rt.eval("game_manager.journal_ui.flipping_to_page")) == 6
 
 
 def test_no_window_means_the_page_is_left_alone(tmp_path, fake_pack):
-    """Level 1 (page 6) is clamped, not windowed: the engine keeps what it was given."""
-    rt, env = _windowed_mod(tmp_path, fake_pack)
-    rt.execute("loadWindow = nil; ModHost.journalWindow = nil")
+    """Level 1 (page 6 of 8): the engine keeps what it was given."""
+    rt, env = _windowed_mod(tmp_path, fake_pack, 8)
     env["show_journal"](8, 6)
+    assert rt.eval("ModHost.journalWindow") is None
     assert int(rt.eval("game_manager.journal_ui.current_page")) == 6
 
 
 def test_a_stale_window_never_moves_a_later_call(tmp_path, fake_pack):
-    """A window left over from an earlier open belongs to that open. Moving a later
-    call's page by its offset would point the journal at the wrong place."""
-    rt, env = _windowed_mod(tmp_path, fake_pack)
-    rt.execute("ModHost.journalWindow = { chapter = 8, offset = 8, token = {} }")
-    rt.execute("loadWindow = nil")
-    env["show_journal"](8, 6)
-    assert int(rt.eval("game_manager.journal_ui.current_page")) == 6
+    """A window left over from an earlier open belongs to that open. Moving a later call's page by its offset would point the journal at
+    the wrong place. The later one here: the same chapter with a list that needs none, and another chapter."""
+    for many, chapter in ((8, 8), (0, 8), (20, 3)):
+        rt, env = _windowed_mod(tmp_path, fake_pack, 20)
+        env["show_journal"](8, 18)
+        assert int(rt.eval("game_manager.journal_ui.current_page")) == 6
+        env["many"] = many
+        env["show_journal"](chapter, 6)
+        assert int(rt.eval("game_manager.journal_ui.current_page")) == 6
+        assert int(env["game_manager"]["journal_ui"]["current_page"]) == 6, (many, chapter)
 
 
 def test_the_mod_reads_full_story_numbering_through_a_window(tmp_path, fake_pack):
-    rt, env = _windowed_mod(tmp_path, fake_pack)
-    rt.execute("loadWindow = 8")
+    rt, env = _windowed_mod(tmp_path, fake_pack, 12)
     env["show_journal"](8, 10)
     assert int(env["game_manager"]["journal_ui"]["flipping_to_page"]) == 10
     assert int(env["game_manager"]["journal_ui"]["current_page"]) == 10
@@ -1468,37 +1633,33 @@ def test_hdmods_story_lock_arithmetic_holds_on_level_2(tmp_path, fake_pack):
     `flipping_to_page <= start + 1` and its exit conversion at
     `flipping_to_page >= start + count - 1`. Those have to fire on the same spreads
     they would with the full list, or the player can flip out of the lock."""
-    rt, env = _windowed_mod(tmp_path, fake_pack)
-    rt.execute("loadWindow = 8")
+    rt, env = _windowed_mod(tmp_path, fake_pack, 12)
     env["show_journal"](8, 10)
     ui = env["game_manager"]["journal_ui"]
     start, count = 9, 4
     assert ui["flipping_to_page"] <= start + 1, "LEFT not blocked on the first spread"
-    rt.execute("game_manager.journal_ui.flipping_to_page = 4")  # engine flips right
+    rt.execute("game_manager.journal_ui.flipping_to_page = 8")  # engine flips right
     assert ui["flipping_to_page"] >= start + count - 1, "exit not reached on the last spread"
 
 
 def test_closing_the_journal_returns_raw_values(tmp_path, fake_pack):
-    rt, env = _windowed_mod(tmp_path, fake_pack)
-    rt.execute("loadWindow = 8")
+    rt, env = _windowed_mod(tmp_path, fake_pack, 12)
     env["show_journal"](8, 10)
     rt.execute("game_manager.journal_ui.state = 0")
-    assert int(env["game_manager"]["journal_ui"]["flipping_to_page"]) == 2
+    assert int(env["game_manager"]["journal_ui"]["flipping_to_page"]) == 6
 
 
 def test_another_chapter_on_screen_returns_raw_values(tmp_path, fake_pack):
-    rt, env = _windowed_mod(tmp_path, fake_pack)
-    rt.execute("loadWindow = 8")
+    rt, env = _windowed_mod(tmp_path, fake_pack, 12)
     env["show_journal"](8, 10)
     rt.execute("game_manager.journal_ui.chapter_shown = 5")
-    assert int(env["game_manager"]["journal_ui"]["flipping_to_page"]) == 2
+    assert int(env["game_manager"]["journal_ui"]["flipping_to_page"]) == 6
 
 
 def test_everything_else_is_the_real_object(tmp_path, fake_pack):
     """hdmod hides the flip arrows and rewrites menu input through game_manager.
     Those must reach the real journal and the real game props."""
-    rt, env = _windowed_mod(tmp_path, fake_pack)
-    rt.execute("loadWindow = 8")
+    rt, env = _windowed_mod(tmp_path, fake_pack, 12)
     env["show_journal"](8, 10)
     gm = env["game_manager"]
     gm["journal_ui"]["arrow_left"]["y"] = 100.0
@@ -1512,17 +1673,16 @@ def test_everything_else_is_the_real_object(tmp_path, fake_pack):
 def test_a_page_write_through_the_mod_lands_in_engine_numbering(tmp_path, fake_pack):
     """hdmod never writes a page field today. If anything ever does, it writes in the
     numbering it reads in, and the engine must get the window position."""
-    rt, env = _windowed_mod(tmp_path, fake_pack)
-    rt.execute("loadWindow = 8")
+    rt, env = _windowed_mod(tmp_path, fake_pack, 12)
     env["show_journal"](8, 10)
     env["game_manager"]["journal_ui"]["flipping_to_page"] = 12
-    assert int(rt.eval("game_manager.journal_ui.flipping_to_page")) == 4
+    assert int(rt.eval("game_manager.journal_ui.flipping_to_page")) == 8
 
 
-def test_without_the_flag_the_mod_sees_the_real_game_manager(tmp_path, fake_pack):
-    """No workaround, no proxy: the mod's view is exactly what it always was."""
-    rt, env = _windowed_mod(tmp_path, fake_pack, flag=False)
-    assert rt.eval("rawget")(env, "game_manager") is None
+def test_a_game_without_a_game_manager_has_no_view_of_one(tmp_path, fake_pack):
+    """There are builds that do not hand it out. A mod that asks for it finds nothing there, as it would by itself."""
+    _, env = _hosted_book(tmp_path, fake_pack)
+    assert env["game_manager"] is None
 
 
 def test_what_a_file_returned_to_require_can_be_looked_up_by_its_path(fake_pack):
@@ -1567,3 +1727,51 @@ def test_the_hosted_mods_runs_together_must_fit_one_datagram():
     rt.execute('ModHost.controls["b.mod"].captureRun = function() return "small" end')
     rt.execute("states, why = ModHost.captureRunState()")
     assert rt.eval("why") is None and rt.eval("states['b.mod']") == "small"
+
+
+# ------------------------------------------------- what there is of a run will do (dev126)
+
+PARTLY = """
+    asked = {}
+    ModHost.hostedPacks = function() return { "a.mod", "b.mod", "c.mod", "d.mod" } end
+    ModHost.controls["a.mod"] = { captureRun = function(partly)
+        asked[#asked + 1] = tostring(partly)
+        return "a's run", { bytes = 7 }, partly and { "one local", "another" } or nil
+    end }
+    ModHost.controls["b.mod"] = { captureRun = function() return nil, "nobody knows where it keeps its run" end }
+    ModHost.controls["c.mod"] = { captureRun = function() error("boom", 0) end }
+"""
+
+
+def test_the_simulation_server_gets_the_run_of_every_mod_that_can_hand_it_over():
+    rt = runtime()
+    rt.execute(PARTLY)
+    rt.execute("states, why, lacking = ModHost.captureRunState(true)")
+    assert rt.eval("states['a.mod']") == "a's run" and rt.eval("why") is None
+    assert rt.eval("states['b.mod'] == nil and states['c.mod'] == nil and states['d.mod'] == nil")
+    assert [rt.eval("lacking")[i] for i in range(1, 6)] == [
+        "a.mod: one local", "a.mod: another", "b.mod: nobody knows where it keeps its run", "c.mod: boom",
+        "d.mod: not set up for it"]
+    assert rt.eval("asked[1]") == "true"
+
+
+def test_a_returning_player_gets_the_run_of_every_mod_or_none():
+    rt = runtime()
+    rt.execute(PARTLY)
+    for pack, why in (("b.mod", "b.mod: nobody knows where it keeps its run"), ("c.mod", "c.mod: boom"),
+                      ("d.mod", "d.mod is not set up for it")):
+        rt.execute(f'ModHost.hostedPacks = function() return {{ "a.mod", "{pack}" }} end')
+        assert rt.eval("{ ModHost.captureRunState() }")[1] is None
+        assert rt.eval("{ ModHost.captureRunState() }")[2] == why
+    assert rt.eval("asked[1]") == "false"
+
+
+def test_with_nothing_at_all_to_hand_over_it_says_why():
+    rt = runtime()
+    rt.execute(PARTLY)
+    rt.execute("""ModHost.hostedPacks = function() return { "b.mod", "d.mod" } end
+        states, why, lacking = ModHost.captureRunState(true)""")
+    assert rt.eval("states") is None
+    assert rt.eval("why") == "b.mod: nobody knows where it keeps its run, d.mod: not set up for it"
+    rt.execute("ModHost.hostedPacks = function() return {} end states, why = ModHost.captureRunState(true)")
+    assert rt.eval("states") is None and rt.eval("why") == "no mod is hosted"

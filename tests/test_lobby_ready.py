@@ -10,10 +10,9 @@ while it is still IDLE — so that screen change is skipped. By the time they
 re-enter the room the phase becomes LOBBY while they are ALREADY STANDING IN THE
 CAMP, so no further screen change ever arrives and the announcement never runs.
 
-The server gates `join_pending` on `client.ready`, so the world host is never told
-to fold them in: the player sits in the camp indefinitely, which is the "they were
-never set into the game" report. A poll now covers the ordering the screen change
-cannot see.
+The server lets only those into a run who are ready, so the player sits in the camp
+indefinitely, which is the "they were never set into the game" report. A poll now
+covers the ordering the screen change cannot see.
 
 Run:  python -m pytest tests/test_lobby_ready.py -q
 """
@@ -87,7 +86,7 @@ def test_the_rejoin_ordering_that_the_screen_change_cannot_see():
     run(rt)
     assert int(rt.eval("announced")) == 1, (
         "a player who joined the room while already in the camp never announced "
-        "readiness, so the host was never told to fold them in"
+        "readiness, so the server never let them into the run"
     )
 
 

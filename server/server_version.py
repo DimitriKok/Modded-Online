@@ -7,21 +7,24 @@ wastes an evening. This answers the question directly.
 
 It opens a throwaway room (the only reply that carries the server's version is
 `joined`), reads the version, and leaves again immediately so nothing is left
-behind. It declares relay mode, so it needs no inbound port forward.
+behind. It goes there and back the way the game does, so it also says whether a
+game on this PC can reach that server. HOSTING.md has what to do if it cannot.
 
 Usage:
     py server_version.py                      # the official server
     py server_version.py 127.0.0.1            # your own local one
-    py server_version.py <host> 26000        # any other host and port
+    py server_version.py <host>:26100         # any other host and port
 
-Exit code 0 means the server matches this copy of the mod, 1 means it does not
-(or did not answer) — so it can be used in a script.
+Exit code 0 means the server is as new as this copy of the mod or newer, 1 means
+that it is older (or did not answer) — so it can be used in a script.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import random
+import re
 import socket
 import sys
 
@@ -36,9 +39,11 @@ DEFAULT_PORT = 26000
 
 
 def ask(host: str, port: int, timeout: float = 3.0):
-    """Open a room, read the server's version out of `joined`, then leave."""
+    """Open a room, read the server's version out of `joined`, then leave. OSError or UnicodeError: there is no way there."""
     cid = f"vercheck-{random.getrandbits(32):08x}"
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    # the IPv4 address where there are both, as the game does it
+    family, _, _, _, there = min(socket.getaddrinfo(host, port, type=socket.SOCK_DGRAM), key=lambda at: at[0] != socket.AF_INET)
+    sock = socket.socket(family, socket.SOCK_DGRAM)
     sock.settimeout(timeout)
     # port 0 = relay mode: the server answers whatever source address it sees, so
     # this works from behind NAT exactly like the game's bridge does
@@ -47,11 +52,14 @@ def ask(host: str, port: int, timeout: float = 3.0):
     room = None
     try:
         for attempt in range(1, 4):
-            sock.sendto(json.dumps(hello).encode(), (host, port))
+            sock.sendto(json.dumps(hello).encode(), there)
             try:
                 data, _ = sock.recvfrom(4096)
             except socket.timeout:
                 print(f"  attempt {attempt}: no reply after {timeout:.0f}s")
+                continue
+            except ConnectionResetError:  # Windows hands us the other machine's word for it
+                print(f"  attempt {attempt}: nothing listens there")
                 continue
             try:
                 reply = json.loads(data.decode())
@@ -68,36 +76,56 @@ def ask(host: str, port: int, timeout: float = 3.0):
             # tidy up: don't leave a stray room sitting on a public server
             for _ in range(3):
                 sock.sendto(json.dumps({"t": "leave", "room": room,
-                                        "cid": cid}).encode(), (host, port))
+                                        "cid": cid}).encode(), there)
         sock.close()
 
 
+def numbers(version: str) -> tuple[int, ...]:
+    return tuple(int(n) for n in re.findall(r"\d+", version))
+
+
 def main() -> int:
-    host = sys.argv[1] if len(sys.argv) > 1 else PUBLIC_HOST
-    port = int(sys.argv[2]) if len(sys.argv) > 2 else DEFAULT_PORT
-    print(f"asking {host}:{port} which build it is running ...")
-    version, protocol, room = ask(host, port)
+    parser = argparse.ArgumentParser(description="Asks a Modded Online server which build it is running.")
+    parser.add_argument("server", nargs="?", default=PUBLIC_HOST, help="its address, with its port or without: relay.example.org:26100")
+    parser.add_argument("port", nargs="?", type=int, help=f"if it is not in the address ({DEFAULT_PORT})")
+    args = parser.parse_args()
+    host, port = args.server.strip(), DEFAULT_PORT
+    together = re.fullmatch(r"([^:]+):(\d+)", host)  # (an IPv6 address has more than one colon)
+    if together:
+        host, port = together[1], int(together[2])
+    if args.port is not None:
+        port = args.port
+    if not 0 < port < 65536:
+        parser.error(f"there is no port {port}")
+    print(f"asking {host}, port {port}, which build it is running ...")
+    try:
+        version, protocol, room = ask(host, port)
+    except (socket.gaierror, UnicodeError):
+        print(f"\n[FAIL] Found no server called {host}. Are you online?")
+        return 1
+    except OSError as exc:
+        print(f"\n[FAIL] This PC has no way there: {exc}")
+        return 1
 
     if version is None and room is None:
         print("\n[FAIL] no usable reply.")
         print("  - is the server running, and reachable on that UDP port?")
-        print("  - py probe.py <ip> tests plain connectivity separately")
+        print("  - HOSTING.md, \"Nobody can connect\", goes through it step by step")
         return 1
 
-    print(f"\n  server build : {version if version else 'older than 1.0.63 (does not report one)'}")
+    print(f"\n  server build : {version or 'it does not say, so it is an old one'}")
     print(f"  protocol     : {protocol}")
     print(f"  this pack    : {LOCAL_VERSION or 'unknown'}")
 
-    if version is None:
-        print("\n[STALE] That server predates version reporting, so it is definitely")
-        print("        NOT running your updated server.py. Deploy it and restart the")
-        print("        server process — editing the file is not enough on its own.")
+    if version is None or LOCAL_VERSION is not None and numbers(version) < numbers(LOCAL_VERSION):
+        print("\n[STALE] The server is older than this pack. What is new here does not work there yet.")
+        print("        HOSTING.md, \"Update\": copy the whole server folder onto that machine, and there")
+        print("            sudo bash server/install.sh")
+        print("        A server that somebody starts by hand has to be stopped and started again instead.")
         return 1
     if LOCAL_VERSION is not None and version != LOCAL_VERSION:
-        print(f"\n[STALE] The server is on {version}, this pack ships {LOCAL_VERSION}.")
-        print("        Server-side fixes in this pack are NOT active there.")
-        print("        Copy server/server.py over and RESTART the server process.")
-        return 1
+        print("\n[OK] The server is newer than this pack. It plays with older ones too.")
+        return 0
     print("\n[OK] The server is running the same build as this pack.")
     return 0
 

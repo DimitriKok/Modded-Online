@@ -1,5 +1,2827 @@
 # Changelog
 
+## 2.0.0-dev139
+
+**What a mod does by counting frames comes at the same moments on every game.** Many mods do something every so-and-so-many frames, as HDmod does with its bubbles of acid. In a room each game had a count of its own for that, so it came at other
+moments for each player. Now the relay names one number for all as a run begins. What a mod has asked to be called for every so often comes at the same frames as well. If one player's party was through a door some frames before the others', the clock of
+that game stayed off for the rest of the run, with all that mods time and roll by it. Now it is put right at the next door. And one player's open pause menu could keep a part of the game's work from that game alone. The relay is **1.0.40** and has to be updated first. With an older one only the second and the last of the
+four are there. Every game in a room has to have dev139, because a room takes one version only. It has run in simulated games only.
+
+### Evidence
+
+- It came up while dev138 was made, and stands in the limits of that build. Nobody has reported a fault that comes from it. The owner, on 29 December 2026: "yes, fix the frame counter next".
+- A mod asks with `get_frame()` which frame it is. What the game says to that goes on from its start, in menus and while it waits for somebody too, so it is another number on each PC. A hosted mod gets a count of ours instead. That goes by the time of the run, which is the same on every game. But a
+  run's time begins at 0, and a mod's count must not go back, so it went on from where it was. And where it was was each game's own affair.
+- In simulated rooms on dev138: 4401 on a game that had been played on before the room was opened, and 79 on the other, for the whole evening. With one player on a line that is 90 ms slower they began alike, and after every restart from the second on they were
+  one frame further apart. At 170 ms it was three frames each time. After a floor that everybody loads again they were four frames apart if one had heard of it 90 ms later. Whoever came into a run under way was behind by all that had been played of it.
+- Read in a public copy of HDmod (December 2023): its acid rolls for new bubbles where `get_frame() % 35 == 0`. So one frame of difference is enough for a bubble to come at another moment, or on one game only, and what is hit by it goes another way.
+- One more of that kind: what a mod was told in the middle of an update was the number of that frame or of the one before, by whether it had asked since the last frame. HDmod asks for its music as a picture is drawn, and one PC draws more of them than the other.
+- **Called every so often.** What a mod sets with `set_global_interval` had the same fault. Each game counted from when the mod had set it, which is as it is loaded for most, and went on between two floors for as long as that took there. In a simulated room on dev138 one that comes
+  every 35 frames was 10 frames apart on two games, on every floor. Spelunky 2.5 has one of that kind, as the logs of its rooms say. What it is for is not known here. The public copies of HDmod have none.
+- **A door.** This came up as random evenings were played with the first two. Everything here goes by the time of the run, in frames. If a floor differs a little on one game, or a spelunker stands elsewhere, its party can be through the door some frames before the others' or after them. What was put
+  right at that door was where it leads, the seed, and what everybody carries, but not the run's time. So that stayed another one there for the rest of the run, and with it the count, what comes every so often, and all that a hosted mod rolls with `math.random`. In simulated rooms on dev138, with a
+  mod that places a few things by chance: every later floor was another one on that game, or the simulation server's game left the run. Without that game everybody had to load the next floor again. Nobody has reported it. But a floor that once came out differently, and nobody knows why, may have been one of these.
+- **The pause menu.** This came out of a review of the first three. In a room the world goes on while one player has the pause menu open or has left the game's window: we take the game's flag for that down as each update begins. But the menu raises it by itself, and nobody knows whether it does that before an update
+  or in one. If the flag is up as an update ends, the game leaves out ON.GAMEFRAME (read in Overlunky's source). In simulated rooms on dev138, with a menu that raises it in the update, that happened on the game of that player alone: a hosted mod heard of no frame, its count of frames stood, and one that asks at ON.POST_UPDATE
+  or in a timer of its own if the game is paused did nothing. What we do in every frame ourselves stood as well, without any mod too, and that is how a spelunker gets through a layer door. After a gap in the line that game did not catch up for as long as the menu was open. Nobody has reported any of it.
+
+### Fixed
+
+- **`get_frame()` says the same number to a hosted mod on every game of a run**, from the way into it on: after a restart, on a floor that is loaded again, for whoever comes in at a door, and on the simulation server's game. It does not go back, but for the two cases under Limits.
+- **`get_ms()` stays each game's own, and goes on evenly.** Mods measure with it how long something has lasted, such as HDmod's songs. As a floor was loaded again it had gone on by the whole time of the run at once. It does not any more.
+- What a mod is told does not go by when it has asked before.
+- All hosted mods of a game have the same count.
+- The relay names the number: higher than that of any game in the room, at the start of a run and as a floor is loaded again. If somebody comes in who is further than the others, or less than ten seconds behind them, all of them go past both at that door.
+- **What comes every so often comes at the same frames.** On a floor of a run a hosted mod's `set_global_interval` comes whenever `get_frame()` is a multiple of its frames. With an older relay, which names no number for that, it goes by the run's time. One that the mod sets on that floor counts from there, as it would by
+  itself.
+- **The run's time is the same on every game again behind the next door.** Whoever decides that door says it as well: the simulation server's game, or the relay by the rule that it has for all else there. The count goes along, and `get_ms()` does not jump.
+- What a hosted mod rolls on the way to a floor goes by how many screens the run has had, and not by that time any more. So it is the same there, too, before the time has been put right.
+- **One player's pause menu keeps nothing any more from the mods on that game, from what we do there in every frame, or from catching up.** The flag is down from the end of the update until all of that has run, the mods' timers among it, and up again before the picture. In the camp and without a room it stands for the menu as
+  ever. This needs no relay.
+- The mods' count goes on as each update ends, also in one that has no ON.GAMEFRAME. At ON.POST_UPDATE a mod is told the number of that very frame, as by itself. It was that of the frame before if the mod had asked in that update already.
+- `desync_log.txt` has a line for each number that the relay names, `clk=` in the `gen[...]` lines of every floor, and `the run's time is 1057 in this room, and was 1037 here: put right` on a game whose time was another one. The relay's log says what it names, and `run's time` where games differ at a door. A line with `the pause menu here` comes once for a floor on which the menu had its flag up as an update ended. That will say how the real game does it.
+
+### Tests
+
+- `tests/test_mod_clock.py` (whole rooms, with a mod that reads both at every callback that it can have, has something come every so often, and rolls at each step of a load), `tests/test_relay_clock.py`, `tests/test_own_pause_menu.py`, and more in the tests of the dice, the timers, the doors and the
+  referee. 255 new tests in all. On dev138 220 of them fail.
+
+### Limits
+
+- **What `get_ms()` says at one moment is still another number on each game.** Only differences are the same, and not across a floor that is loaded again or a door behind which the run's time is put right. A mod that does something by `get_ms() % 500` does it at other moments on each.
+- As a run begins, as a floor is loaded again, and at some of the doors at which somebody comes in, `get_frame()` goes on by ten seconds or more at once, on every game alike. What a mod had put off by it is due then.
+- **It goes back in two cases.** As the simulation server's game comes back into a run, its own count goes to where the others are. And that of a game whose party was the last one through a door goes back by those frames at the next one.
+- On the floor on which the run's time came apart it stays so to the end. Nor is it put right by a way to another floor that is no door with a transition behind it, or by a door where nobody answered for 20 seconds. The next door does it then.
+- On the screen between two floors what comes every so often goes on, as it would by itself, and the count does not. So the first time on the next floor is early or late by up to as many frames as that screen took. In a simulated room one of 300 frames came once after 90, and once after 389. It is so on every game alike.
+- If a mod sets one of those on a floor for one game only, as it may for somebody who has just come in, it is apart from the others' to the end of that floor. And two that it has set for as many frames each, some frames apart, come together from the next floor on.
+- While another pause is up as well, as in a boss's scene or in a menu of a mod's own, the flag of one player's pause menu stays where it is. A mod that asks for it there finds it on that game alone.
+- What a mod counts by itself and does not set back as a run begins is each game's own. So is `get_global_frame()`, which counts from the start of the game.
+- What a mod has set with `set_global_timeout` before a door can come some frames apart behind it, because what is between two floors takes as long as it takes on each PC.
+- Whoever comes in at a door has not been on the way there with the others. What a mod rolls on that way for the next floor comes to something else on that game. Found as this was made. It is so since people can come into a run (dev131), and if a floor is another one by it, that player waits for the next door as before.
+- Two older faults came up in the review of this build, and are not corrected in it. **Whoever comes into a run under way has no `ON.START`**, because the game has that on the first floor of a run only. So what a mod sets up there is missing on that game until the next run begins. In the public copy of HDmod that is the ghost's
+  time, as its source says: it comes after three minutes there, and after two and a half on the others' games. And if a run begins anew while one game is between two floors already and another is not, only the first has `ON.SCREEN` as the new floor is there. A mod that rolls with `math.random` in that, and once more at
+  `ON.LEVEL`, comes to something else there. If it builds by it, that floor is loaded again.
+- In the camp, in the menus and without a room each game's count is its own.
+- Whether the real game's pause menu raises its flag in an update is not known. If it does not, nothing of what is said about it above has ever happened.
+- Rollback revision **26**. A PASS from before does not count any more.
+- Those of dev134 to dev138, but for this one.
+
+## 2.0.0-dev138
+
+**HDmod's red error between two floors, dice of a mod that hung together, and a run that began after its first floor.** The Lua error that the owner saw with HDmod on the screen after 4-2 was ours. One kind of a hosted mod's callbacks
+ran on screens where the game itself never runs it, so HDmod's idol trap went off there. And what a hosted mod chose by chance at one moment of a run said something about what it chose at the next. That may be why Spelunky 2.5 gave them
+Olmec every time, but how 2.5 picks its boss is not known here. A third fault came up on the way: in a room a mod heard of the first floor of a run before it heard that the run had begun. All three are corrected for any mod. So are some smaller ones, of games that are late or go back, and of a restart that
+somebody presses alone just as a floor has faded in. The relay stays at **1.0.39**. Every game in a room has to have dev138, because a room takes one version only. It has run in simulated games only.
+
+### Evidence
+
+- The owner, on 28 December 2026, after an evening with dev137 (room PVLM, two players): "in terms of hdmod, it seemed to work as intended. as we were playing though to olmec tho, we got a lua error". The picture is of the screen after 4-2:
+  `idol.lua:251: sol: cannot set (new_index) into this object: no defined new_index operation on usertype`. And: "When you get to the olmec area, you get a random boss normally. since the update, we have only gotten olmec. could the update be
+  related to this, we could have just gotten that lucky". There were no logs. So what follows is from the sources and from simulated games.
+- **The error.** Read in Overlunky's source: the game runs a callback for `ON.FRAME` at the end of each update that has moved the level's time, on a floor and on no other screen. With us it ran along with those for `ON.GAMEFRAME`, and the
+  game has those in the camp, between two floors, on the death screen and in the arena as well. Read in a public copy of HDmod (December 2023): in such a callback its idol looks if it still lies where it was, and if not, its trap goes off. Between
+  two floors the idol's number belongs to something else. So the trap went off there, and what it took for the walls of the temple were none.
+- HDmod's own file, hosted in a simulated room of two on dev137, gives the owner's error after a floor of the temple. After one of the jungle it breaks two things that are not its blocks, and after one of the dwelling it sets up a boulder, which nobody would
+  notice there. With dev138 it does none of that. The fault is older than this repository (dev86), and it was the same without a room.
+- The same step had lost a call. As a floor begins, before it has faded in, the game runs those for `ON.FRAME` once, with the level's time at 1 (or 0, on a floor that opens with a scene). A mod that sets something up at that moment never did it with us.
+- **The boss.** 2.5's source could not be had for this. So whatever a mod can choose by was tried with 50 made-up ones that pick one of four: at each event, with `math.random` and with the game's own dice, by another floor to go to and by
+  their own memory, with a server's game and without. On dev137 each of them came to different ones from run to run, to the same one on every game, and got to the floor that it had picked. So by none of these ways it is Olmec every time.
+- But the choices of one run hung together. In a room a mod's `math.random` gets a new seed at every moment that all games share, and all of those are the run's number with a few bits turned. Our generator (xorshift64*) carried so small a difference
+  through as it was. Reckoned over 1,500 runs: what `math.random(2)` or `math.random(4)` came to as a run began said for certain what it would come to at any later moment of that run. For one of 8 or 16 it was right three times out of four, for one
+  of 6 more than one time out of three, for one of 10 one time out of four. A mod that picks an area as the run begins, and a boss on the way to a later floor, had one boss to each area in every run.
+- Since dev136 this goes for what a mod rolls at `ON.RESET` too, because since then the mods of all games hear of a new run with the same dice. Before that they did not hear of every one, or such a roll came from what was left of the last run. That fits "since the update". It is not
+  proven.
+- Five more of that kind. What a mod rolled as the first floor of a run was there (at `ON.START`, for one) was the very number that it had rolled at `ON.LOADING` on the way to it. The seeds go by the run's time, and that stands from the way out of one screen until the
+  next one has faded in, and between two floors as well. Two hosted mods rolled the same numbers at the same moment. All callbacks of a mod for the same moment of a load began with the same of the game's own dice, in a room and alone: what one of them got with
+  a chance of one in ten, all of them got. After `math.randomseed()` without a number, which asks for one by chance, each run had the same rolls. And of `math.randomseed(a, b)` only `a` counted.
+- One where the games did not agree: when a later floor is loaded again because it came out differently, each game leaves it at another frame. So what a mod rolled with `math.random` on that way was not the same on all of them.
+- **What a mod hears first.** This came up as the first two were checked. The game does not send `ON.START` (a run has begun), `ON.SCREEN`, `ON.LEVEL`, `ON.FRAME` and the like one after the other. At the end of each update it goes once
+  through all callbacks of a script, and runs each whose event has come. So a mod hears of a new floor in the order in which it registered its callbacks, and it can count on that: what it sets up as a run begins is there on the first floor.
+  In a room each of these events had a turn of its own, so that the order is the same on all games, and `ON.LEVEL` came before `ON.START`. So on the first floor of a run a mod went by what the last run had left, or by what is in its file. That is
+  not the same on every game. HDmod has such a case: its ghost comes after 2:30, and it sets that as a run begins. In a simulated room of two it came at 3:00 on the game that had just been started, and at 2:30 on the one that had played
+  before. One like it can part two games in any mod.
+- Measured with 40 mods made up by chance: in a room on dev137, 14 to 20 of them heard something else, or in another order, than by themselves. How many it is goes by the order in which the game keeps our callbacks, and with up to 9 of the 40 two games of one room differed.
+  Without a room it was 10 of 40. With dev138 it is none.
+- **After a gap in a line, and after a way back.** The new order has to hold in a game that catches up as well, and in one that goes back to an earlier frame (`mo_rollback.on`). So mods made up by chance were compared there too, a late game with one in step, and one that is
+  corrected or has guessed wrong with one that never was. Besides what this build itself had wrong by then, that showed seven small faults of older builds. Only the first two can come without `mo_rollback.on`.
+- **A press as a fade ends.** The update in which a floor has faded in is most likely a frame of the world already: a floor begins with its time at 1, and in the logs of dev9 it is at 2 as our gate comes to its first frame. The simulated games did not have
+  that, and now they do. Whoever pressed Instant Restart alone in that very update, or chose the options, was a frame ahead of the others then, for the whole floor. That is so in dev136 and dev137, and it takes no mod. Nobody has seen yet how the real game goes about it,
+  so both ways are tested.
+
+### Fixed
+
+- **A hosted mod's callbacks for `ON.FRAME` run when the game would run them**: on a floor only, once for each frame that moves its time, and the first one too, as the floor begins.
+- **In a room a mod hears all that comes at the end of an update in the order in which it registered its callbacks**, whatever each of them is for. So it is as by itself, and the same on every game. Only a restart (`ON.RESET`) and the way
+  out of a screen (`ON.LOADING`) come after the rest there, in this order.
+- **What a hosted mod rolls at one moment does not say what it rolls at another**, nor what another mod rolls, or another callback at the same moment. Each step of a load has dice of its own as well. (Where that is still so: see below.) On every game of a room the rolls are the
+  same, as before, and now also on the way to a floor that is loaded again.
+- `math.randomseed()` gives other rolls each time, the same on every game. `math.randomseed(a, b)` goes by both, and gives back what it went by, as Lua's does.
+- `math.random(0)`, very wide ranges, and seeds that no whole number can hold were an error. They work as in Lua, or as a 0.
+- A game that catches up after a gap in its line, right at a door, told the mods of the way out before they had heard of the last frame. They hear of both in the usual order. And if a mod or a scene stops the world in one of those frames, they hear of
+  that update (`ON.POST_UPDATE`) as on the other games.
+- If a game catches up from the very update on in which the world goes on again, after a screen of a mod's own or the ankh's scene, its mods heard of one frame more than those of the others. They hear of as many.
+- Instant Restart that one presses alone, or the options, in the very update in which a floor has faded in: that fade is over, and is not put back any more. That game stays in step with the others.
+- With `mo_rollback.on`, for hosted mods: after a correction or a wrong guess `ON.POST_UPDATE` came once more for the frame that the game was on. One that came while the game was held left out the callbacks for the frame that it went back to. A timer that the mod had taken away
+  again in the frames that were played anew went on running. After a second one, back to a frame that the first had played anew, `set_global_interval` and `set_global_timeout` came a frame late. And a checkpoint that a wrong guess had thrown away was not made anew, so a correction for that
+  frame had nothing to go back to.
+
+### Tests
+
+- `tests/test_end_of_an_update.py`, `tests/test_frame_on_floors.py` and `tests/test_mod_dice.py`, 456 new tests in all. On dev137 356 of them fail. The first two have a small engine that goes through a script's callbacks word for word as Overlunky
+  does (`tests/update_engine.py`), and some hundred mods made up by chance. Each runs once by itself and once hosted, alone and in a room, with our own callbacks in four different orders, and has to hear the same. The rooms of
+  `tests/whole_game.py` go about it in that way now as well, and count their frames as the game does.
+- `tests/test_catch_up.py` has the mods made up by chance in a game that catches up, one with a drill, and one that is corrected or has guessed wrong at any moment. In `tests/test_end_of_an_update.py` the game goes through states made up by chance as well, and goes back
+  to saves of its own from any of them.
+- Whole rooms: a ghost that has to come at the same time for everybody, and a late game where the world goes on again (`tests/test_end_of_an_update.py`), a press in the very update that ends a fade (`tests/test_fades.py`), and a mod that presses by itself where the game comes
+  to the way out before anything else (`tests/test_restart_and_mods.py`). In `tests/whole_game.py` the update that ends a fade moves the world.
+- An independent reviewer looked at this build twice before it was given out. The third fault above came up there, and so did most of what is said about late games and the press as a fade ends. What this build itself had wrong by then is corrected as well, and each has a
+  test: two files of a mod with the same name in different folders had the same dice, and so had one function for two events. In a room `ON.GAMEFRAME` came once too often at the end of each fade. A late game did not tell a mod of the way out of a floor that this mod
+  had taken by itself. And a mod could hear of a load that had just been called off.
+
+### Limits
+
+- Nobody has seen either of the two in the real game yet. If 2.5 still gives Olmec every time, it is something else, and then its files are needed.
+- It can have been luck. If there are two bosses, all of three runs come to Olmec one time in 8, and if there are four, one time in 64.
+- Several callbacks that a mod registers from one and the same line of its code still have the same dice from the game at the same moment. What a mod rolls while it is loaded is the same at every start. Two floors of a run with the same world, level and
+  area have the same dice from the game, and so have the two or three times that `ON.LOADING` comes for one floor. With `math.random` only the first two of them are the same, on the way to a run's first floor, because a game can miss one of the two as a run begins. As long as
+  the run's time stands, between two floors or because a mod holds it, a mod rolls the same in each of those frames. All of that is as before. Nor does anything of ours see to it that all games have the same of the game's own dice at `ON.PRE_LOAD_SCREEN`.
+- Alone, each of a hosted mod's callbacks runs when the game comes to it, as before. That is nearly always the order in which it registered them.
+- If another script that is not hosted by us sends the game somewhere, or changes a floor's time, right after ours had its turn, the hosted mods hear of it all the same, once, but not in the order that is said above. The log has a line with `ORDER:` then.
+- What a hosted mod gets for `get_frame()` and `get_ms()` is not the same on two games if one of them has played before the room was opened, or some frames more of the last run. A mod that does something at every 35th frame, as HDmod does with its
+  bubbles of acid, does it at another moment on each. That is as before too. It takes a new relay, and is not in this build.
+- A mod that asks for updates by itself (`update_state`) hears of some things in another order in a room than by itself. That is so in fewer cases than before. And one that presses Instant Restart by itself and holds the world in the same moment has one frame less for some of its
+  callbacks, on that game only. No such mod is known.
+- Rollback revision **25**. A PASS from before does not count any more.
+- Those of dev134 to dev137.
+
+## 2.0.0-dev137
+
+**HDmod's first time in the camp, and its Olmec.** Two faults that the owner saw as they played HDmod together. After its tutorial and after real runs, the camp still began as if everybody played the mod for the first time, with the journal
+on the ground. And Olmec was in his second phase from the start, and there twice. Both were faults of ours, and what is done about them goes for any mod. The relay stays at **1.0.39**. Every game in a room has to have dev137, because a room takes
+one version only. It has run in simulated games only.
+
+### Evidence
+
+- The owner, on 28 December 2026: "When you go back to the camp, the journal still spawns as if its your first time playing but you still get some save progression, you can see the camp changed and the journal has entries in it." And "olmec in
+  hdmod spawned in the second phase, we could also see 2 of them glitched out". There were no logs. So what follows is from the sources and from simulated games.
+- **The camp.** The game keeps how far somebody's first time is in their save, in `savegame.tutorial_state`: the journal is taken (1), the key is there (2), the camp's main exit is unlocked (3), somebody has gone through it (4). HDmod's
+  own beginning, with the story journal and the locked doors, is on for as long as that is 2 or less. In a room nobody unlocks that door and goes through it. It asks everybody if they are ready, and the run begins on every game at
+  once. So the game never came to the end of it.
+- There was something for that in HDmod alone since dev64. It did nothing if somebody had left the journal on the ground. And it changed only what the room's host had lent to everybody. Since dev133 each guest has their own save back after
+  a run, so for a guest it was lost every time. The entries in the journal are another matter: the game counts those in each player's own save as they play. That is how somebody had both, a journal with entries in it and a first time in
+  the camp.
+- Dev64's entry below says that a log had `tutorial=2` after a full run. Read again, that number is most likely the one that HDmod has for "this is the tutorial", which is 2 as well. So nobody had seen yet how far it really was. The log says it now.
+- In simulated rooms of three on dev136, with a made-up mod that goes by that number as HDmod does: after the tutorial and a real run the camp was a first one again for everybody, wherever between 0 and 2 the number was. (Dev64's
+  way knew HDmod only.)
+- **Olmec.** Read in two public copies of HDmod (June and December 2023): it tells the game once that Olmec stays in his first phase, in its callback for the game's first screen, the logo. Read in Playlunky's source: a mod that is marked as unsafe, as ours
+  is, is off at every start of the game until the player ticks it in the main menu. By then the logo is long over. So nothing that a hosted mod does there was ever done, in a room or alone. And read in Overlunky's: the game has Olmec go
+  into his second phase below a height of 100. HDmod has him at 99.5 as the level begins and at 98.5 after the opening scene. So he was in it from the first moment on, open and flying, and HDmod's fight is made for the first one only.
+- **That there were two of him** is most likely the same fault. For the opening scene the game has a figure of its own of him, beside the real one (read in Overlunky's source too). With the real one open and flying already, both are there
+  to be seen. That is not proven. HDmod's level has one of him only, and nothing of ours makes another or touches that scene.
+- HDmod does two more things in its callbacks for the logo: it frees the camera in its camp, and looks up which characters are unlocked already.
+
+### Fixed
+
+- **The first time in the camp is over once a run begins through its main exit**, as in the game itself. That goes for what the run is played on, on every game, and for the own save of everybody who is in that run. For whoever comes in
+  at a later door it is over once they are really in it: after another door, or after 20 seconds on that floor. If it does not work out with them before that, theirs is as it was. A run through another door of the camp, such as the
+  one to HDmod's tutorial or a shortcut, does not end it. That does not do it in the game either. Whoever is in the camp while the others play keeps theirs as it is.
+- **Whoever is in that half state now** is out of it after the next run through the main exit. Nothing has to be deleted.
+- **The first real run after the tutorial began twice** where dev64's way worked, because the room's host had come to something new with it. It begins once.
+- **What a hosted mod does at the game's first screen is done** as Modded Online starts, once: after the mods have got what they had saved, and before they hear of the main menu, as it would have been. Where such a callback sends the game
+  does not count, because a mod that skips the intro would take the player out of the main menu.
+- `desync_log.txt` has how far the first time is in every camp of a room (`camp doors hooked: ... | prologue at 4 of 4`), when a run has ended it, and which mods had something to do at the first screen.
+
+### Tests
+
+- `tests/test_prologue_ends.py` and `tests/test_late_start.py`, 204 new tests in all with the one in `tests/test_camp_doors.py`. On dev136 168 of them fail. The random evenings of `tests/party.py` have players who are somewhere in their
+  first time, and three doors in the camp.
+- An independent reviewer looked for faults in both changes before this build was given out, and found five. Three are corrected: a guest who closed the game after a real run without a death had their own save taken for somebody else's at the next
+  start, and SYNC SAVE DATA refused it. A try to come into a run that did not work out ended their first time all the same. And two lines in the log said more than was so. The other two are below: a first real run that
+  begins twice, and what a mod looks up at the logo.
+- It looked once more at how those three had been corrected, and found four more. Whoever had come in at a door and was out of the run again some floors later had their first time back. After a real run without a death, what a guest reached in an evening alone
+  made their own save look like somebody else's again. A try to come in still ended the first time if the game was closed in that load, the room was left, or the others began another run without them. And whoever began anew
+  with another save right after such a run had the first time over in that one too. The first three are corrected, and so is the fourth if they delete the old one (see below). Each has tests that fail without that.
+- Its third look, at what had been done about those four, found one rare case more. Somebody has closed the game after a real run without a death. Some evening later they reach by themselves just what the host of that one had, and the game is closed
+  before it has counted that run. Then they lost it at the next start. That is corrected. It also named a condition in the code that no test needed. There is one now.
+
+### Limits
+
+- Nobody has seen either of the two in the real game yet, and why there were two of Olmec is reckoned only.
+- Whoever leaves out the tutorial and begins a real run at once is over their first time too. By themselves they could not, because the door is locked. In a room it was never locked. HDmod's door to its tutorial stays in the camp.
+- The camp in a room is the room host's, and what is reached there is the host's alone, as since dev133. A guest has their own camp again once they have left.
+- The game writes it into the player's file as it writes everything else, which is on the death screen as far as is known. If the host's game is closed before that, their next run ends it once more. A guest's is noted, and comes back at the
+  next start.
+- Whoever comes in at a door and plays on their own progress there is over their first time at once, also if it does not work out with them. That is so if nobody has anything to share, or if the room is theirs and they are back after a crash.
+- Whoever puts another save in the place of the one here by hand, right after a real run without a death, has the first time over in that one too. If they delete it instead, they have not.
+- If what a mod saves by itself goes by how far the first time is, its first real run begins twice, that one time. The others have to be on what the host's mod has come to with it.
+- What a mod does during the intro, the prologue and the title is not done. Those are scenes, and what a mod changes there is gone with them. The log names mods that have something for them. A mod that waits for the logo in another way than
+  by `ON.LOGO` still hears nothing.
+- What a mod does at the logo it does on the player's own progress, and not again as the room host's comes. If it looks up there what is unlocked and builds its levels by that, somebody else's levels are not the host's. HDmod does look that up there,
+  and again for each level (the same two copies), so it is right. No mod is known with which it would not be.
+- Rollback revision **24**. A PASS from before does not count any more.
+- Those of dev134 to dev136.
+
+## 2.0.0-dev136
+
+**A mod's own journal, and a mod's own menus.** HDmod's tutorial opens a journal of its own on every floor, and the game closed as it did, also for somebody who plays alone. Now a hosted mod can put as many
+pages into the journal as it likes. Two more things about screens that a mod shows of its own: a menu that everybody operates together picks the same on every game, and the simulation server's game is no longer held by a
+book that nobody there can close. Of an Instant Restart either the mods of all games hear, or none. And one player's line that becomes slow no longer makes everybody slow. That last one is in the relay, so this comes with relay **1.0.39** (1.0.35 is still
+the oldest that will do). Every game in a room has to have dev136. It has run in simulated games only, like the eight builds before it.
+
+### Evidence
+
+- The owner, on 27 December 2026: HDmod's opening tutorial opens its journal several times, and with Modded Online the game closes then, "even if it's in single player". That was known since dev55 (HANDOFF.md, section 2). There
+  was a way around it, a file in the pack's folder by the name of `mo_nojournalpages.on`. Nobody who only plays could know of that, and in the camp it left out 12 of HDmod's 20 pages.
+- What was measured in the real game then: the game builds 8 pages for the story, and HDmod returns a list of 20. Hosted, each longer list closed it, those of 12 and those of 20, in the camp and in the
+  tutorial. None of 8 did. (HDmod run by Playlunky itself gets away with 20.)
+- Read in Overlunky's source: it empties the game's own list of pages and puts the mod's into it, one after the other (`on_open_journal_chapter`). With more of them than before that list has to move in memory. Overlunky does that with an
+  allocator that by its own comment crashes in lists which the game itself has made. That fits everything that was measured. It is not proven, and it does not explain why the mod gets away with it when it is not hosted.
+- A made-up journal that counts as the real one did, and "closes" if its list has to grow: 144 of 200 random stories of a mod with pages of its own closed it on dev134. None of 4,900 closes it now, and each of them looks
+  the same, picture by picture, as in a game that takes a list of any length.
+- Found on the way, in simulated rooms. In 7 of 12 random runs with menus that are for all, two games of dev134 picked different things. In none of 400 of this build. A server's game with a mod's book open held the players for 20
+  seconds at every door. And one player's Instant Restart that the others did not go along with put a mod on that game into a run of its own: the next floor was not the others' any more.
+- Read in a public copy of HDmod (June 2023): it has an order of levels of its own. It sends every load that begins on its 1-4 to 2-1, and in its tutorial each one to the next part of that, unless the game's flag for a restart is up. In a room
+  that flag was down by then. On dev134 a made-up mod with such an order went to its next level where the room had begun a run at 1-1, or had a floor loaded again.
+- A line that became slower bit by bit, two simulated players, 64 kinds of lines: in 16 of them everybody played fewer than 58 of the 60 frames in a second for good, 52 in the worst. In 12 of those it was the player with the good line who was told to
+  hold back. With this relay it is one of them, for about three seconds, and with three players none.
+- One whose way there takes now longer and now shorter, in simulated rooms with two players, 72 kinds of lines: on dev135 everybody played fewer than 58 frames a second for good in 17 of them, and 49 in the worst. Now it is in 10, and none below 54.
+- Read in Overlunky's source: the game holds the world by a pause from the start of a load on, and takes that down by itself as the screen has faded in. An Instant Restart that comes to nothing was taken back by cutting off every fade for half a
+  second, that of a floor which had just been loaded too. In simulated games that go by the source, that player's game stood there for good from then on, and the others waited for it. Every version so far had this. Nobody has reported it.
+
+### Fixed
+
+- **A mod's own pages in the journal.** The game never gets more of them than it has built. It gets a window onto the mod's list, with the page in it that is being opened, and as the reader comes to its end, the pages that are there get
+  the numbers of the next ones. The mod counts in its own numbers and notices nothing. That goes for every chapter and every hosted mod, and needs no file: `mo_nojournalpages.on` can be deleted. (With the word `restore` in it the game still
+  keeps its own pages, to compare.)
+- **A press in a mod's menu could get lost on one game.** A level-up screen and the like is operated by everybody together: each press goes to all games in one order. A game on which that menu was not open yet dropped it, and picked something
+  else than the others. That took no more than some frames between two players, and the simulation server's game can be seconds behind. Now a press says for which run, floor and menu it is, and waits until that one is there.
+  It waits as well in the game of somebody who is just coming into the run and has not got all of it yet.
+- **A press right after such a menu has opened.** Mods do without it for a second or so, and so every game waits for that long. But one that stood still for three seconds just then, or drew 20 pictures in a second or 144, waited for something else than
+  the mod did. It took the press too early, and picked something else than the others. Now it goes by the pictures and the updates that it has had since, and not by the clock.
+- **Whoever looked at such a menu for 20 seconds** picked on their own from then on, for the rest of the session, and so did whoever pressed something while the line was gone for 4 seconds. Now a menu goes back to a player's own pad only
+  if something was tried in vain in it, and that menu alone.
+- **The simulation server's game in a mod's book.** At the start of a floor a tutorial opens the journal for each player to read and close. Nobody sits at the server's game, so it stood there for good, and the players waited for 20 seconds at every
+  door until it was taken out of the run. Now it closes the book by itself. If something else of a mod stands open there for 5 seconds after all players have gone on, it steps out at once, and comes back at a later floor.
+- **A mod's book between two floors.** In a room we closed any journal that was open on a transition, because one can be left over from the death screen. So a mod's own was gone before anybody could read it. Now it stays.
+- **A mod's book that is closed as the game is on its way somewhere else.** HDmod lets the floor fade in as the player closes its journal. If the room had just begun the run again, or that player was on their way to the camp, this was written over the way
+  there, on that game alone. They began the new run on the old floor, or stood on it for good, in no run. Now that way goes on, whatever a script does to its fade. And a game that stood still for three seconds just then took the flag of our own
+  warp for an Instant Restart. How long the way there takes does not matter any more.
+- **An Instant Restart that the others do not go along with.** The mods of whoever pressed it had heard of it before it was taken back, and many begin their run anew then. From there on that game could build other floors. Now no mod hears of a
+  press that comes to nothing. That goes for one that a mod makes with a button of its own as well.
+- **Instant Restart pressed while a screen fades in** no longer stops that game for good. What was going on before a press that comes to nothing goes on: the fade from where it was, the way through a door, a mod's book that somebody closes in that
+  moment.
+- **Instant Restart pressed just before the party goes somewhere by itself.** For half a second after a press that comes to nothing, every fade was taken for the restart's own and called off, but for the one through a door. So whoever had pressed it just
+  before a mod took the party to another floor stayed behind, and that floor was loaded again for everybody, twice. Whoever pressed it just before the party won the game stood on the last floor alone. Now only a way to 1-1 or to the place where the run
+  began counts as the restart's.
+- **The options, chosen from the pause menu in the middle of a run**, stay shut as before. But whoever chose them just as the party went through a door stayed behind on the old floor, and while a floor faded in their game stood
+  still for good. Now they go along.
+- **An Instant Restart that they do go along with.** Only the mods of those who had pressed it heard that a run begins, each at their own press, and those of the simulation server's game never did. Now the mods of every game hear of it once, at the
+  same point, and roll the same dice there. Where the run begins is still for the room to say.
+- **A mod with an order of levels of its own**, such as HDmod. With it an Instant Restart from 1-4 led to 2-1, and one in the tutorial to its next part. So did a floor that the room had loaded again. Now the flag for a restart is up whenever the
+  mods hear of the load that a run begins with, as it is alone. Any other load that the room asks for leads where the room has it, unless the player ends their adventure or leaves for the main menu as it begins.
+- **One player's line that becomes slow.** A game plays a frame when it has everybody's input for it. If one line has become longer than the delay that the run was begun with, the others wait for a frame here and a frame there. The relay is to notice
+  that and to have that game hold back. But it went by the time between two packets, and a game that waits goes on sending. So it noticed nothing, or took the wrong one for it. Now it goes by the frames that were played. And where a line is longer than that
+  delay for good, everybody waited for 0.2 seconds every four seconds. That is gone too.
+- **One player's line that shakes.** Some of its packets come in time and some do not, so its shortest way fits in that delay and its longest does not. The relay went by the shortest one only. Now that player's game holds back as well, once somebody has
+  waited for six of its frames in a second or more, in six of the last ten seconds.
+- **Whoever ended their adventure as a run faded out of the camp** was taken to be pressing Instant Restart. They read twice that they are in the next run, asked for one that nobody wanted, and did not get to the camp. Now they do.
+- **Instant Restart pressed as a game without a line goes back to the camp** led to a floor of that player's own, and the room had them in the lobby once the line was back. Now they get to the camp, and come in at the next door.
+- **Our own callbacks always run in the order that we have registered them in.** The engine goes by a table of numbers. With many mods (from about 180 callbacks on) our last three could come first there, with up to one list of mods in twelve. In simulated
+  rooms nobody could come into a run that was under way then. Nobody has reported that. It was found by reading.
+- **A book is told from a menu** by who has opened the journal: a hosted mod, with its pause or some frames before or after it. What a player opened by themselves does not count.
+
+### Tests
+
+- `tests/test_custom_journal.py` with a journal of its own (`tests/journal_engine.py`), and `tests/test_menu_of_a_mod.py`, `tests/test_book_of_a_mod.py`, `tests/test_restart_and_mods.py` and `tests/test_fades.py`, which play whole games in a room. More in
+  `tests/test_late_inputs.py`, `tests/test_late_player.py`, `tests/test_ordered_passes.py`, `tests/test_joins.py` and `tests/test_who_is_waited_for.py`. 1,720 new tests in all.
+- The simulated games hold the world while a screen fades, as the real one does. Until dev135 they did not, so no test could see what a fade that is cut off does.
+- The mod in the simulated rooms is hosted as in the real pack now, and `Game.LATE_FIRST`, `BACKWARDS` and `MIXED` give the engine another order of callbacks.
+
+### Limits
+
+- **Nobody has seen yet that the game takes other numbers on the pages of a journal that stands still.** That is needed where somebody reads on past the window, as in HDmod's 20 pages in the camp. The floors of its tutorial do without: that the game
+  takes another page number right after the journal opens was confirmed in the real game with dev62. At worst wrong pages are shown.
+- A list with some of the game's own pages in it, such as two more in the bestiary, ends where the game's own does when somebody turns the pages. What the mod has added after that is there only if the mod opens it directly. A list with an odd
+  number of pages gets an empty one at its end. A mod that looks how many pages the journal has (`#journal_ui.pages`) reads how many the window has.
+- A menu that opens in the same picture in which the last one closes counts as one with that. One that only answers to two buttons at once, or to a button held for long, goes back to the player's own pad after 20 seconds. If a mod reads each player's
+  own buttons in a menu, only that player can operate it. And if a mod opens its menus as it draws, they come later on a machine that draws 15 pictures in a second. Two thirds of a second later, and they count as other ones than those of the others.
+- Whoever presses Quick Restart on the death screen: their mods hear of it at once, and again with the run. A mod that counts its restarts counts one more there. The time that the real game takes from our warp to the load is not known.
+  The mods are told in either case.
+- Whoever's line shakes and is told to hold back waits for 0.2 to 0.3 seconds until what they press is there, and not for 0.1 to 0.2. So it is done only where that line costs everybody a tenth of their speed. One that costs three to five frames a second is
+  left as it is.
+- What was seen of HDmod's book in the real game (dev62) fits a fade that stands still behind it, and that is how the simulated games have it. If the fade goes on there, a run that begins again while somebody reads has its first floor loaded once more as they
+  close the book. (Tried in simulated games. After that everybody plays on together.)
+- Whoever has waited in the camp comes into a run from there, and those who were in the last one come from its floor. A mod that goes by that, and not by the game's flag for a restart, can build another floor for the first. It was so before, and no real mod
+  is known to do it.
+- Rollback revision **23**. A PASS from before does not count any more.
+- Those of dev134 and dev135.
+
+## 2.0.0-dev135
+
+**A mod that did not run, however often the game was started again.** Modded Online took each file of it that hands nothing back for one that is not there, so the mod stopped as it was loaded. It would not have had
+its pictures and sounds either, because it keeps them in folders of its own. Both were faults of ours, and any mod can be built like that. The relay stays at **1.0.38**. Every game in a room has to have dev135,
+because a room takes one version only.
+
+### Evidence
+
+- The owner's screenshot of dev134. The mod is ticked, and the menu says: "does not run yet. Restart the game. If that does not help, install it again". Neither could ever help.
+- In simulated games dev134 stops that mod at the sixth of its files. For a file that returns nothing the engine's `require` gives `true`, by Lua's own rule, and ours gave nil. Nil is what a file gives that is not there, and the mod
+  looks at that. Read in Overlunky's source.
+- What the game gets for a picture of a script is what Playlunky has made of it for the pack whose script asks, and for a hosted mod that is ours. Only a mod's folders `Data`, `res` and `soundbank` ever came into it. Read in
+  Playlunky's source.
+- That mod brings tests of its own, which play it in stand-ins for the game. More than 400 of them were run with the mod hosted by this build. What passes without us passes with us, but for one that weighs the memory (see
+  Limits). It found the last fault below.
+- What the setup does on the disk was also run with Windows' own commands, in Wine: more than 450 pictures and 60 level files in about four seconds, an update of them, one of two mods unticked, and undo.
+
+### Fixed
+
+- **`require` goes by the engine's rules** now, all of them: `true` for a file that returns nothing, a file next to the one that asks before one in the mod's folder, `init.lua` for a folder, a `.lua` at the end of a name, the names
+  of Lua's libraries, and the game's folder for a mod that says it is unsafe.
+- **Pictures from any folder of a mod.** They are linked into a folder of ours, each mod's apart, and the game is told that path. So the first start after the tick, or after this update, asks for a restart, and the one after that takes
+  longer, because Playlunky converts them once. Several mods with pictures can be ticked at a time now, as long as only one of them has a folder `Data`, `res` or `soundbank`.
+- **Sounds, banks, images and whatever else a mod opens by its path** come from the mod's own folder. `io.open_mod("main.lua")` was our main.lua until now. What two mods write down with `io.open_data` has a folder for
+  each, too. And text that a mod turns into a function (`load`, `loadfile`, `dofile`) runs among the mod's globals and not among ours.
+- **An update of a ticked mod.** The new scripts met the pictures, sounds and levels of the version before, until somebody took the tick away and set it again. With other levels than the other player has, two games build
+  different floors. Now it is noticed at the next start, and the game asks for one more restart.
+- **The menu says what is wrong.** If a mod stops with an error as it is loaded, the bottom line has the error, `modded_online_boot.log` too, and a room that plays this mod says so instead of "Restart the game".
+- **A list that never ended.** Each callback and timer that a hosted mod has ever registered stayed in a list of ours. With a mod that sets a timer in every frame that came to about 30 MB an hour.
+
+### Tests
+
+- 43 new ones, most of them on a PC in small with mods, Windows' commands and Playlunky's converter (`tests/mods_pc.py`). On dev134 34 of them fail.
+
+### Limits
+
+- It has not run in the real game yet, and not in a room with two players.
+- What a mod reads straight from a PC's keyboard, controllers or mouse (`get_io`, `mouse_position`) happens on that one game only. That is nothing new. In a room what somebody does with it is missing on the others' games.
+- An update that changes a file within one minute and leaves its size as it was is not noticed. Take the tick away and set it again.
+- A picture whose name has letters from outside of the PC's own alphabet may stay where it is. The setup says so in the log.
+- If one of two ticked mods with pictures is unticked, Playlunky converts those of the other one again at the next start.
+- A mod that has pictures to put over the game's own (`image_map` in its `mod_info.json`) still needs them in `Data` or `res`.
+- Of each callback and timer that a mod registers a number stays, so that the mod can only take back its own. With a timer in every frame that is about 6 MB an hour.
+
+## 2.0.0-dev134
+
+**What simulated people still found in dev133.** Eight repairs. Three of them are in the relay, so this comes with relay **1.0.38** (1.0.35 is still the oldest that will do). Every game in a room has to have
+dev134, because a room takes one version only. It has run in simulated rooms only, like the six builds before it.
+
+### Evidence
+
+- Dev133 was played on after it was out, in 11,575 random stories: evenings of up to four people who come, leave, crash and are back, half of them with machines that are too slow and lines that are gone
+  for up to 45 seconds, and stories about starts, restarts, progress and saves. Two went wrong. They are the first two faults below.
+- 1,143 evenings with more of one thing in them (coming and going, restarts, slow machines and lost lines, the server's game) found the third.
+- A review of how rooms and runs begin and end played about 280 evenings of its own, through the menus as people do. It found the last five, and more of the third.
+- Each of them is a test that failed before. After that came 1,744 more evenings of all these kinds, 533 of them on the final code, and 36 batches of whole games with much coming and going. None went
+  wrong by a fault of the mod.
+
+### Fixed
+
+- **A run with nobody in it.** Somebody came into a public room while the others played, and the others left. Whoever was there now pressed Quick Restart in the camp, without having gone through a door
+  there before. The run began without them, so with nobody in it, and it never ended. From then on they read "A run is on. You're in the next one", and so did everybody who came into that room later. Now whoever
+  asks for a run plays in it. By its code today's public version (2.0.0-dev86) has this fault too. The same could happen where the start waited for a simulation server's game, and whoever had asked for it left
+  meanwhile.
+- **Whoever had left a run twice had to wait for the next one.** End Adventure is how somebody who has died comes back at the next door. The relay counted that as one of two tries to come in, although it had worked
+  out. After the second time they read "You're in the next one", for as long as the others played on. Since dev131.
+- **Somebody leaves just as everybody loads a floor again**, because it came out different. A machine that was slow to load it heard of that before its first frame there, and the others after it. So one game
+  counted a player less, their things lay there some frames earlier and a little higher, and the floor after that was another one on that game. It takes all three at once. That was one of the limits of dev133.
+  And whoever left a moment before that, or in the transition: one game had dropped their bag on the old floor already, and another one dropped it on the new one. So it was there on some games only, until the relay
+  put that right some seconds later. Now it lies on the new floor on every game. If somebody had taken it on the old one, they have what was in it.
+- **The next room after one without a run.** Everybody was still in the camp when the relay was started again, or their line was gone for too long. The next HOST, JOIN or START QUEUE had no character select, and three
+  seconds later the game said "Left the online session". And whoever had been ready in that public room was ready in the next one, while they were still in the main menu.
+- **At the door of the camp just as the others die.** For some seconds nobody knows if the run is over. All that time the game took the door for a new one on every frame, so a button that was held counted
+  each time: ready, not ready, ready. If it ended with "not ready", everybody waited for that player.
+- **A restart that was still open in the room before.** Somebody asked for a run that had to wait for the server's game, went to the main menu and into another room, and there it began, with nobody else in it. It takes a relay on the
+  same PC. That one answers before the next frame, so the game never saw itself without a room, which is when it gives such things up. In the same way somebody who had just died read "Run over" in a room that had no run yet.
+- **One lost datagram, and somebody played as Ana.** In a public room only one message says whom somebody new has picked, until they go through a door. If that was lost, and they pressed Quick Restart in the camp first, they
+  were the default character, on every game. Now the relay says in the lobby whom it has for each player, and a game that reads something else there says it again.
+- **Two messages that were not true.** Where nobody can come in at a door, because one of the games has that switched off, whoever came into a public room read "You're in the next one". They were not, until they went
+  through a door of the camp. And whoever was ready at a shortcut as the others restarted read that the server is out of date.
+
+### Tests
+
+- Every test that plays whole games looks at its end whether a run is on that nobody is in, and the random evenings do so all the time.
+- 66 new ones.
+
+### Limits
+
+- Those of dev133 but for the one above.
+- If a dead player's game says by itself that everybody is dead, less than 20 seconds after it has come in at a door, that one counts as a try. Otherwise a game on which something is wrong could come in for ever.
+
+## 2.0.0-dev133
+
+**Players need nothing but the mod, and the relay lives on the Ubuntu machine.** Last of six steps. The game talks to the relay by itself. Until now a Python program on each
+player's PC did that, so everybody had to install Python. The relay is a service with an installer: it starts with the machine, and again if it ever ends. A tool makes
+the archive that players get, and in such a build nothing works that is only for tests. What a player has reached is safe now, in the mods and in the game itself: it could be
+lost in several ways, in the public version too. This comes with relay **1.0.37** (1.0.35 is the oldest that will do), and every game in a room has to have dev133. The
+game's side has run in simulated rooms only. The installer has run on real Ubuntu systems, though not on the owner's.
+
+### Evidence
+
+- Overlunky has a socket for scripts that sends and hears (`UdpServer`) since Playlunky 0.18.0. Read in its source, with what it does when a line is dead, a port is
+  taken, or a router is in between. A stand-in that does the same is in the tests, and all simulated rooms run on it now.
+- **The installer** has been played through on Ubuntu 20.04, 22.04 and 24.04, each time with 69 checks: the first installation, an older relay that still has the port, an
+  update while somebody plays, a new version that does not start, going back, a relay that is killed or hangs, and taking it off again. A restart of the machine was tried
+  on its own on all three. 94 more checks (86 on 24.04, which has no cron there) are about a machine where somebody had a relay before: started by cron or by a script, which may
+  start it again whenever it ends, from another folder, or as a service of the same name.
+- **Linux and the Steam Deck.** Setting up a mod with files of its own had never worked there: Proton has only a stand-in for PowerShell that does nothing. Under Wine 9 all 606
+  files of a mod are set up now, as links and not as copies.
+- **Lost progress** was found by reading, and each case is a test that failed before. They play on simulated PCs with many starts of the game, a disk that can be full, files that are in use,
+  and a kill after any single change of the disk. Many thousand random stories of ticks, starts, evenings in rooms and hours without Modded Online came after that, and some thousand
+  evenings of up to four people who come, leave, crash and are back. They found ten more cases that nobody had thought of. In some of these evenings there are machines that are too slow
+  for the game, and lines that are gone for up to 45 seconds.
+- A room of four in a run makes about 0.9 GB of traffic in an hour at the relay, a room of two 0.25 GB. Measured, headers included.
+- The archive for players has 43 files and 0.7 MB. The tests load the whole mod out of it.
+
+### Added
+
+- **A connection of the game's own.** No Python, no second program in the Task Manager, no waiting for one to start. If nothing comes back the player reads why, when the system
+  says why: a firewall, no network, no server there. `modded_online_connect.log` has a line for each connection.
+- **`server/install.sh` and `server/modded-online.service`.** `sudo bash server/install.sh` on Ubuntu or Debian puts the relay there, updates it, and goes back (`--back`) or takes it off
+  (`--remove`). It tries a new version on another port before the old one makes room. `systemctl status modded-online` says how many are playing.
+- **[HOSTING.md](HOSTING.md)**: running a relay, from the first copy to "nobody can connect", and on one's own PC.
+- **`tools/release.py`** makes the archive for players out of a list of files, with a plain version such as `2.0.0`. It uploads nothing.
+- TESTING.md has a list of all switch files at its end, and how to test alone.
+- **The menu says what is wrong with somebody's mods**, in its bottom line as it opens: a mod that runs by itself and not under Modded Online, a second Modded Online, two
+  mods with files of their own, or one that is ticked and does not run. Until now nothing on the screen did.
+- An address can have its port behind it: `relay.example.org:26100`.
+
+### Changed
+
+- **A released build has no test switches.** `mo_part.on` and all the others that make a fault, take a repair from the room or play by other rules do nothing there, and
+  TEST PLAYERS is not in its settings. What is left puts more into the log or helps a player's own screen. Test builds like this one have them all.
+- **README.md is for players now**, and says what to tick and where. What it had for developers is in SERVER_MODE.md, TESTING.md and HOSTING.md.
+- The mod is called *Modded Online* in Playlunky's panel, without the words after it. Nothing is kept under that name.
+- The question about sending logs says what is in them: the names of the players in the room and the list of mods. It said that nothing personal is shared.
+- Python is still needed for a relay on one's own PC (HOST with `127.0.0.1`), for TEST PLAYERS, and with a Playlunky before 0.18.0, where it goes on as before.
+  `"useBridge": true` in `config.json` brings the old way back anywhere.
+- **If a room has other mods, the menu says what to do**: tick it, restart, install it, or that the host has to. It told everybody to switch the mod on in
+  `load_order.txt`, and then it runs by itself, which no room takes either. A long message goes into several lines now, where it had been made so small that nobody could
+  read it.
+- **What was reached in a mod without Modded Online counts here now.** The mod goes on from that, if nothing was played here since the last SYNC SAVE DATA and the mod was not
+  updated since. Else it goes on from here. Evenings in somebody else's room do not count, because everybody plays on the host's progress there. The game may ask for one more
+  start, because it has read the older save already. SYNC SAVE DATA is still what brings progress
+  from here into the mod's own folder. What is written over is kept in Modded Online's folder (`.mo_older`).
+- The notice about a restart asks to close the game from the main menu, because only there the save of the next mod is ready for the game.
+- **Whose progress counts in a room.** Everybody still plays on that of whoever has opened it. It is in the memory of the others' games only, and never in a file on their PCs. Now it
+  goes out anew before every run, an Instant Restart included and whoever asks for it. So what the host has reached or bought in between counts for everybody. A run begins a moment later for
+  that: a third of a second with a save of 24 kB, one second with 100 kB. If it takes longer than one and a half, whoever asked reads why. If whoever opened the room leaves, the next
+  one's own counts from the next run on. After a crash the others stay on it for two minutes, and whoever opened the room has it again as soon as they are back, however long that takes.
+- The relay starts no run for a game that has not heard yet who has come or left. It tells it, and the game asks again. So nobody is in a run without the host's progress because they came at
+  that very moment.
+- The relay writes who was playing when it is told to stop.
+- Today's public version (2.0.0-dev86) plays on this relay. It asks its players to update the server whenever that has another number than its own, so it is told the number it
+  expects.
+- `server_version.py` says what to do if the relay over there is older, and that a newer one is fine. It told everybody to copy the folder and start the relay again.
+- `server/probe.py` is gone. It tried the old way, with a fixed port on the player's PC. `server_version.py` asks the relay as the game does now, from a port of its own.
+
+### Fixed
+
+- **What somebody had reached in a mod under Modded Online was deleted** as soon as they ticked another mod or took a tick away, and for a mod without files of its own at
+  every start of the game. Two ticked mods wrote over each other's, and SYNC SAVE DATA gave every ticked mod the same files, the ones of another mod too. Now each mod has
+  its own in Modded Online's folder, whatever is ticked. Today's public version (2.0.0-dev86) has this fault and the next three as well.
+- **After a death in somebody's room a player's own Spelunky save had the unlocks of the room's host.** They were in the game's memory until the player left, and the game writes
+  its save as the death screen begins. Now they are in there from the camp to the end of a level only, and go at once if somebody takes away Modded Online's own tick there.
+- **Somebody who had never saved in a mod could go home from their first evening in a room with the host's progress in it.** There are mods that take an empty text for no news,
+  as the example in Overlunky's own source does. They stayed on the host's when the player left, and wrote that down.
+- **Two games in a room could be on two different ones.** The host's progress was sent once, as somebody came. What the host then reached or bought in a mod was missing on the others, and
+  a mod that goes by it built other floors there. After a crash of the host's game the room went on with somebody else's. Whatever makes two games differ in this now ends with the next run:
+  a purchase in the camp while the others look at the death screen, something reached on one game only, a message that was lost.
+- **Characters, shortcuts and wins that somebody reached without Modded Online were set back** at its next start, if the game had been closed in somebody's room before. Now only what
+  is less than it was comes back.
+- **The save of one mod could go over that of the next, or over the player's own**, if the game wrote it between a change of the ticks and the restart.
+- **Quick Restart pressed twice could throw away the run that had just begun**, and so could two players who pressed it half a second apart. Everybody stood still for about four seconds
+  then and began once more.
+- **A game that was closed on the death screen, or crashed as that came up, kept the others from the next run.** They stood still on its first floor for 20 seconds, or pressed Quick Restart
+  for a whole minute, and nothing said why. Now one press is enough. If it was the host's, the run begins once that game is out of the room, 15 seconds after it was closed at most, and a line says what
+  it waits for. If it was somebody else's, the run begins at once, and everybody stands still for 8 seconds. After a crash in that load it is 22 seconds. A restart that gets no answer says so as well.
+- **So did a game that had closed as it came in at a door**: it was in the next run, and the others stood at the start of that for up to 41 seconds. A run begins now without whoever has not been heard for
+  8 seconds and has not said that they load something. They come in at a door when they are back, and need not do anything for it.
+- **A game that had crashed and was started again could find its own room full, or be somebody new in it.** Its first hello was lost on the way, or was overtaken by the heartbeat right behind it. The relay took that heartbeat for a word
+  from the game that had crashed, so the player's place was not free until that one had timed out, up to a minute later. Since dev131, and in the relay alone.
+- **Whoever came into a run at the second try could be out of it again for the floor of the first one**, on which their game had built something else. It took somebody else who left the run while they were on
+  that next floor. It was the last of their tries, so they had to wait for the next run. Since dev131, and in the relay alone.
+- **Whoever got back into the room on the death screen while the others played** saw nothing of it and stood there until they pressed something. Now they read that a run is on and when they come in, and their
+  game goes to the camp for that. Whoever comes into the camp of a room with a run on reads it too.
+- **The camp's door could lead somebody into a run of their own although they were in the room.** Their connection had been gone for more than half a minute, they had started something by themselves meanwhile, and were in the
+  camp again before the connection was back. If it was the host, the others could not begin until the host had left that camp once more. Since dev131.
+- **A message that was overtaken on the way could end a run for everybody.** What says who is in the room, sent right before a start and there right after it, said that no run was on. That game believed it
+  three seconds later, and took the others' run with it. Every version so far had this. Nobody has reported it, and it needs two packets that change places.
+- **A restart that came through as the next floor was loading could stop everybody.** A game goes to the new run once that load is over. If its player pressed Quick Restart once more as the floor faded in,
+  or if the machine plays faster than it draws, it took that floor for the first one of the new run, for a single frame. From then on it was a screen ahead of the others. All stood still until the floor
+  was loaded again, and for good if that player left before. Every version so far had this.
+- **End Adventure pressed as a run's first floor fades in left the others waiting for good.** That game stood in the camp and was in the run all the same. Every version so far had this too.
+- **Quick Restart pressed while a mod takes the party to another floor kept that player's game on the old one.** Somebody can have the pause menu open just then. A floor was loaded again for
+  everybody then, the old one if it was the host who had pressed. With the server's game in the room that player stayed there alone until the next door. Through a door that was right already (dev129).
+- **Somebody whose game had left a floor alone, and who then left or crashed, kept the others standing on it for good.** What they had pressed there from then on nobody ever sends. Now the relay
+  says that they stand still, and everybody plays on. The same goes for what is lost right before somebody is gone.
+- **A machine that needs more than 15 seconds for the camp could be put out of the room for it**, and out of a run that had begun meanwhile after 8. Its game said of the floors of a run only that it
+  loads them. Now it says so of every screen, and has 30 seconds for the camp the first time, and after that three times as long as it has ever taken, 20 at least.
+- Somebody whose game is heard and hears nothing itself stood in everybody's way for half a minute. Now they are out of the room after 15 seconds, and in it again as soon as something gets through to them.
+- **With a simulation server's game in the room everybody could stand at every door for 20 seconds, a whole run long.** That game says every second where it is. If it said "on the death screen" or
+  "in the camp" just before it heard of a new run, the relay took it for the end of that run there, and passed on nothing more of what it decided. The further away the relay is from that game the more
+  often: with a ping of 60 ms at one start in seventeen, on the same PC hardly ever. Since dev89. If the players play on in a run that the server's game has ended, one of them takes over after 5 seconds.
+- **On Linux and the Steam Deck no mod with pictures, sounds or levels of its own could be played.**
+- On some Windows PCs neither: those that do not allow PowerShell.
+- **A mod with such files whose folder has a space in its name was never played.** At every start its files were taken out again and a restart was asked for.
+  Nor was any mod with a comma in it.
+- With two such mods ticked every start asked for a restart.
+- HOST on one's own PC started the server on port 26000, whatever stood under SERVER PORT.
+- The relay did not start with Python's embeddable package, which the instructions for Linux and the Steam Deck name as the second way. It is more than one file since
+  dev128, and did not find the others.
+- In a room from matchmaking whoever went through the camp's door while a run was on read that the run starts once everyone is ready. They come in at its next door.
+- A relay that was told to stop while a desync log was on its way to Discord could take a minute and a half for it. A port that it cannot have was always called "already in use".
+- `server_version.py` ended in a page of Python's own words for a name that nobody knows, and on Windows if no relay runs there. It takes `address:port` as one word too.
+- `load_test.py` gave up a room as refused if the word that one of its players is ready was lost on the way. They say it again now, as a game does.
+
+### Limits
+
+- **Real routers, Windows' firewall, and the socket inside the real game** are the first thing to try. TESTING.md test 5 begins with that.
+- A relay that has an IPv6 address only is still reached the old way, with Python on each player's PC.
+- Players with other settings of the same mod still build other levels. Nothing notices that before they do.
+- **When the game writes its own save, besides at a death, is not known.** What the player had is noted at every load, and the next start puts it right. TESTING.md test 5 has a look
+  at the file's date for it.
+- What an older version has already put into somebody's save stays there. Nothing says any more what was theirs.
+- Older versions had one file for what is reached in all ticked mods. At the update it goes to the one that wrote it last, as far as anybody can tell. If there were two, a copy stays in
+  Modded Online's folder as `save.dat.unknown.mo_older`.
+- A few mods bring a `savegame.sav`, the game's own save. The game knows one place for it, so of several ticked mods with one only one has it, and the others run without theirs.
+  What a mod keeps in `save.dat` has nothing to do with that.
+- For Modded Online a mod is its folder. Under another name it is another mod, and goes on from what is in its own folder. An older version of Modded Online does not find what this one keeps
+  either. README.md says what to press before.
+- **A mod that adds what it is given to what it has, or takes it only once, is not on the host's progress alone in a room.** The log names it. The player reads it if something of the host's stays in such a mod after they
+  have left, and a restart puts that right.
+- A save of more than 1.2 MB is not shared. Whoever has the room reads that, and everybody plays on their own. One of 400 kB makes every run begin three to ten seconds later, one of 1.1 MB up to 35.
+  One of more than 60 kB may be a little older for somebody who comes into a run at a door, until the next run.
+- **A run can begin twice, about a second apart.** Everybody plays on while the host's progress is on its way, and the host may reach or buy something just then: the last player goes through a door as
+  the vote for a restart passes. The others have begun without that, so the run begins once more, with it, and the host reads why. That moment is a third of a second long with an ordinary save, and up to
+  five seconds longer if the start waits for a simulation server's game. With a very large save the second start comes later, 6 seconds after the first with 200 kB and 17 with 500 kB. If the host reaches
+  something new in that time too, that run is played on two different ones.
+- If nothing is heard of the host just as somebody asks for a run, it waits until they are heard again or out of the room. That takes 15 seconds at most if their game was closed, and 8 in the
+  middle of a run. If it was closed while it loaded the camp, it takes 20 seconds, 30 if that was the first time there, and longer on a machine that is slow with the camp.
+- If somebody's game closes as a floor loads, the others stand there for 20 seconds, or a minute if it had not loaded one before. Whoever ends the adventure instead of waiting reads in the camp that a run is
+  on, for up to a minute: that game is alone in it, and may only be slow.
+- If somebody leaves in the very moment in which a floor that is loaded again fades in, what they carried drops some frames earlier on a machine that was still loading. In all tests it lay
+  in the same place on every game in the end.
+- If no ticked mod keeps anything, each player's own unlocks in the game count, and what they unlock is theirs. Shortcuts and characters are one player's all the same when a floor is built.
+- The rollback revision is now **21**, because the code that hosts the mods changed. Older verdicts no longer count. Only `mo_rollback.on` needs them.
+
+## 2.0.0-dev132
+
+**A relay that anybody may use.** Fifth of six steps. Until now it believed whatever came to its port, because only friends knew of it.
+Now it takes only what a game sends, and no more of it than games send. It has room for so many rooms and notices when it has more to do
+than it can. It writes nobody's address down. A game and a relay that are too far apart in age say so. With it comes a load test, which
+fills a relay with simulated players and says how many rooms that machine is good for. The shared save could be misused, and that is
+closed (see Fixed). This needs relay **1.0.36** and dev132 on every game. It has run in simulated rooms only.
+
+### Evidence
+
+- **Twenty rooms of four players each**, all in a run, took 71 % of one processor core of the machine that this was built on. No packet was
+  lost, 99 of 100 were with the others within 8 ms, and no game stood still. With forty rooms the core was full: one packet in six was
+  lost, and the games stood still for half a second in a minute, the worst for one second. Twenty rooms of two took 41 %.
+- What a game in a run sends is at most 112 packets with 22 kB in a second. It may send 800 with 800 kB, because a desync log
+  sent from the lobby makes that about 500 with 500 kB.
+- dev86, dev110, dev120, dev127 and dev130 play on the new relay in simulated rooms, through several floors and with somebody leaving. Nothing that they send
+  is refused.
+- 89 of the new tests for the game's half fail on dev131.
+
+### Added
+
+- **Everything that arrives is checked** (`server/intake.py`): is it a message that a game sends, with everything in it that the relay reads, in the type and
+  size that it counts on? Whatever is not is dropped without an answer, and counted. What only goes on to the other games is not
+  looked at so closely, so that a newer game can tell others something new.
+- **So much from one address**, and all those together who are in no room share a small part. Nobody can keep the others waiting by sending a lot.
+- **100 rooms at the same time**, 8 opened from one address and 16 players in rooms from there. After 20 codes of rooms that do not exist an
+  address has to wait before it can try more. `--max-rooms N` changes the first. `--trust ADDRESS` lifts what counts per address for one of your own.
+- **It feels when it has too much to do.** It says a word to its own port and measures how long that waits. From a tenth of a
+  second on nobody can open a new room ("This server is full right now"), and the rooms that are there play on.
+- **`server/load_test.py`.** `python3 load_test.py` in the `server` folder starts a relay of its own, fills it, and says in plain sentences how
+  it went. With an address it tries the relay that runs over there. SERVER_MODE.md, "A relay for everybody".
+- Every ten minutes a line in the relay's log: how much came and went, what was refused and why, how much of a core it took, and how many are
+  playing.
+- **Versions.** The game refuses a relay older than 1.0.35 and says what it has to be updated to. A relay that no longer serves an old
+  game tells it so. If the relay is newer than the game knows, that is only in the log.
+
+### Changed
+
+- **No addresses in the relay's log.** Each has a mark instead, which is the same for as long as the relay runs, so that lines which
+  belong together can still be found. `--log-addresses` writes them as before. Players' names are in it as they were.
+- Desync logs that players send to Discord lose IPv6 addresses, the name of a home folder and Steam ids as well. Until now it was IPv4
+  addresses and the Windows user name.
+- **The relay is three files now**, `server.py`, `referee.py` and `intake.py`. Copy the whole `server` folder.
+- With `--dedicated` it keeps 14 old log files of 2 MB, and not two. `--log-folder FOLDER` puts them elsewhere.
+- What it says reliably goes out 64 messages at a time, and what is said again is limited. Until now all of it was said again four
+  times a second, to somebody who had stopped listening too.
+- The input that it keeps of a run takes less than a tenth of the memory.
+- The shared save of the room's host may be 1.2 MB per file, many times what they have. If one is larger, everybody keeps their own, and the
+  host is told.
+
+### Fixed
+
+- **Whoever had the room could write any file on the other players' computers.** The shared save goes to the others with the name of the file, and their
+  games took that name, a way out of the folder too. It needed a changed copy of the mod on the host's side. Now only the two files of a save are written, whatever
+  the message says, and the relay lets no others through. **Every version with the shared save has this, dev86 included.**
+- **Nobody could connect with some names.** A name is cut after 24 bytes, which can be in the middle of a letter with an accent or a sign from
+  another alphabet. The relay could not read that message, and the game said that it could not reach the server. It cuts between two letters now.
+  The same with the folder of a mod that Windows had written in another way.
+- **A game from before dev131 could stand in the camp for good.** Its player had lost the connection and hosted again, or only the relay's first
+  answer to it was lost. If anything had been said in that room before, the relay did not tell it from where on to listen, and the start of the run
+  never reached it. dev86, dev120 and dev130 all did that in simulated rooms.
+- **A relay on Linux never listened on IPv6.** The port was taken by its own IPv4 half.
+- A number that is no number in one of the messages that must arrive stopped all that came after it.
+- A relay that got the same broken message again and again wrote the whole fault into its log each time.
+
+### Limits
+
+- Whoever makes up addresses can still fill the rooms, or the line. Against that only the host of the machine can help.
+- Nobody but simulated players has been on it. How many rooms the Ubuntu machine takes, the load test has to say there.
+- IPv6 could not be tried where this was built. Python 3.8 is the oldest that it runs on.
+- The system's short queue for UDP is left as it is on purpose. With a long one every packet waits half a second when there is too much to do, and all games
+  stand still.
+- The rollback revision stays **20**.
+
+## 2.0.0-dev131
+
+**A room carries on, whoever leaves, and whoever comes in later is let in at the next door.** Fourth of six steps. It makes no
+difference any more who it is, the room's host too, or whether there are 2, 3 or 4 of them. Somebody new, somebody whose game
+closed, and somebody whose connection was gone wait in the camp and are in the run a door later. The others do not wait for them, and
+no floor loads again. With this nothing during a run needs the server's game any more. This needs relay **1.0.35** and
+dev131 on every game. It has run in simulated rooms only.
+
+### Evidence
+
+- With dev130 a private room closed when its host left or their game closed, and the run was over for everybody. In simulated rooms of two
+  and three without the server's game the others never saw another floor. Now they are on the next one 1.6 seconds after the
+  host left on a transition. If the host's game closed there, it is 9.6, because the relay waits 8 seconds for whoever just
+  fell silent. In a level nobody waits. If it closed while it loaded the next floor, they wait longer (below).
+- Whoever came back into a run was brought in by sending everybody to the next floor, and not at all with a mod whose
+  run could not be handed over whole, such as the Spelunky 2.5 of room FTXT.
+- In simulated rooms where 1, 2 or 3 play, with the server's game and without, somebody comes in at a door: their game plays 0.2
+  seconds after it has loaded the floor, and is level with the others after 0.7 more at most. The others stood still for no
+  frame, whether that machine takes no time to load or 4 seconds.
+- Afterwards every game has the same floor, spelunkers, health, gold, curses, items and dice, on that floor and the next two. The same
+  with half of the messages for it lost, all of them three times, or in another order.
+- Random stories in simulated rooms, in which people leave, crash, are cut off, come in, die and restart at any moment, found more faults.
+  Those are fixed, and each has its tests.
+- A run started within two seconds after somebody had joined the room could be built from two different players' pets and saves. With both in the
+  simulated engine, 34 of the 64 tests of coming back and of restarting failed on the old code.
+
+### Added
+
+- **Coming into a run at a door (`joinv=1`).** The relay tells every game who comes, before it says where the door leads. All games put the
+  same spelunker into the next floor and go on. One of them hands the run over as it loads that floor, with what the hosted
+  mods keep of it, to the new one alone. The relay decides the new player's input until their game is there, as for any late player.
+- **With what.** Empty hands. Whoever was in this run before has their health and their gold back. Somebody new has 4 health and no gold, in
+  the place of somebody who left, too.
+- **If it does not work out**, everybody can read why, the one is back in the camp, and it is tried once more at the next door. After that they are
+  in the next run.
+- **A lost connection finds its room again.** Whoever comes back within a minute is in the same room without pressing anything, and in
+  the run a door later. For two minutes after a game went silent its slot and its spelunker stay its own, and it stays the room's host.
+  A game that was started again gets them back with the room's code, or in a public room with **MATCHMAKING** and a game in progress.
+- **If the relay hears nobody of a room**, its own line is gone, or one that they all share. The room and the run stay then, for as long as
+  their games look for it (95 seconds). Until now they were closed after 8. If it took less than 30 seconds, everybody plays on where they were.
+- `mo_nojoin.on` in any one pack folder turns coming in off for the room. The run header says `joins=on`.
+
+### Changed
+
+- **How long the others wait for a game that loads.** The relay cannot tell a slow machine from one whose game has closed there, so it was a
+  minute for everybody. Now it goes by how long that machine has needed so far: three times as long as its longest load in this room,
+  20 seconds at least and a minute at most. For its first load in a room it stays a minute.
+- **The room's host is whoever has been in it the longest.** Until now it was the lowest slot, so somebody who had just joined could
+  become the host by it.
+- **Every floor is built with the room host's pet and save**, on all games. The pet is the one from the options, and some mods go by how many shortcuts
+  and characters somebody has unlocked. Both used to be sent around in the camp, and whoever had not got them in time built another floor. Now
+  the relay gives them with the start of the run and with every door. The save itself is never written: the values are in the game's
+  memory for the length of a load, and the player's own come back after the run.
+- **Any player in the run may restart it** once everybody has voted for it. Until now the relay took that from the host alone.
+- The end of a run is one question to the relay instead of one message that could get lost. A restart pressed on the death screen
+  waits until it is known whether the run is over for everybody.
+- **The relay that a player's own game starts (Server IP `127.0.0.1`) goes on for the others** when that player leaves the room. It ends by itself
+  with its last room. Until now it was closed under everybody else.
+- A player's connection now has an id of its own, so whatever still arrives from the one before it does nothing. The id of the
+  game is in `mo_player_id.txt`. Please do not pass that file on.
+
+### Fixed
+
+- **Half of the old host's save could be mixed with half of the new one's**, if the host left while it was being sent.
+- **A machine that needs more than 8 seconds for a floor could be thrown out of the run for it.** Its game says that it loads, and has 20
+  seconds then. But if the last input from before came in after that, the relay took the game for back.
+- **What a door said about somebody who left at that very door was not used.** The next floor is still built with them, so one game could
+  build another one. Then it was loaded again.
+- **Whoever was cut off on the death screen left the room after three seconds**, while the others were getting ready for the next run. Their game
+  waits for the answer now.
+- Going through the camp's main door while a run is on said "Starting the run!", and ten seconds later that the server does not answer. It says
+  now that a run is on.
+- **Instant Restart by somebody who is not in the run that is on, or who may not start one, said nothing at all.** On the death screen that player
+  stayed where they were. In the camp the third press began a run of their own. Now they are told how it is, and from the death screen their game goes to
+  the camp, to come in at the next door.
+- **After the server had come back into a run, a pet or a hired hand could be cursed on its game alone (since dev125).** A "no" was
+  written as 0 there, which counts as a yes.
+- **Instant Restart pressed just as everybody had died could tear the party apart.** A press in the last half a second before the death screen,
+  or while that came, took this one game back from it. It stood on the floor with everybody dead, and the others were told that the run goes
+  on, and left the room. If the vote passed in that moment, the old death could end the new run on some games. Dev130 has this too: 26 of the
+  32 tests for it fail there. Now such a press is a vote and nothing else, and the way to the death screen goes on.
+- **With one player and the server's game, a line that was gone for long could leave the server waiting for the rest of the run.** What the
+  player had pressed in that time was lost on the way, and only the server's game still wanted it. Each door took 20 seconds then. After 3 seconds
+  of asking in vain it steps out now, and comes back at a later door.
+- **The zip made with `tools/spike2.py --package` took this machine's own files along**: player and server ids, logs, and the settings
+  of the Discord bot with its password. It leaves them out now.
+
+### Limits
+
+- The run is handed over as the floor begins. What a mod keeps where this pack cannot read it stays behind. If that makes another
+  floor, the new player is out of the run again, and after the second time they wait for the next one.
+- Whoever has just come in has no say for 20 seconds where the games differ, but for a life. No floor is loaded again for them either.
+- A new player's machine has 50 seconds to load the floor. If the others are through it before that, they wait at its end for 5 seconds at most.
+- Somebody from far away who comes in later does not change the input delay of the run. That is agreed on when a run starts. With 130 ms more each way
+  than the others everybody stood still for 0.15 seconds now and then in a simulated room, with 80 ms nobody did.
+- With `--referee off` or `log` and without the server's game nobody says who comes in. Whoever is out of a run waits for the next one then.
+- The rollback revision stays **20**.
+
+## 2.0.0-dev130
+
+**Players' games put each other right.** Third of six steps. In a room without a server's game the relay now also
+sees to what no number says: somebody dead on one game only, a curse, poison, what is held or worn, monsters, items and
+blocks. It says whose game is right, and that player's game gives what the server's game gives where there is one.
+With a server's game in the room nothing changes but one thing, under Fixed. This needs relay **1.0.34** and dev130 on every
+game. It has run in simulated rooms only.
+
+### Evidence
+
+- With dev129 a player who was dead on one game only, or cursed, stayed so until the next door, and
+  an item, monster or block that differed was never put right in a room without a server's game.
+- 19 faults (life, layer, place, curse, poison, power-up, held item, bombs, ropes, health, gold, items, monsters and
+  blocks) in simulated rooms of 2, 3 and 4 players, on the room host's game and on the last player's, 114 rooms: afterwards every
+  game stood exactly where it stands if nothing ever goes wrong. Where the room goes by the game with the fault (two players, the
+  room host's) both had it, and the same.
+- Only a game that the room does not go by is ever written to. While all agree nobody says or does anything.
+- The game that takes stood still for 0.07 to 0.13 seconds in rooms with 20 ms each way.
+
+### Added
+
+- **Taking spelunkers from another player (`refv=3`).** The game that is wrong picks a frame just ahead, asks the one the
+  relay names, waits there, and makes its own the same: brought back, dead, cursed, equipped, moved.
+- **Everybody dead on one game only** is put right before the engine ends the run there. If every game says it, it is the end.
+- **Monsters, items and blocks.** For each kind that differs the relay names one game that goes for the room. It asks the others what
+  they have, and tells them what to do about it once two looks in a row say the same. A game that takes long to look at a
+  kind of thing looks every fourth time only. An even split among the others waits for it. Such a thing is right after 10 to
+  17 seconds, else after 2 to 5.
+- Nobody waits for a player whose connection has failed. Whoever stands still for one plays on after 0.2 seconds.
+- What does not stay right is left alone after three times, until the next floor. With **AUTO RESYNC FLOOR** on every game that floor
+  starts again instead, once.
+- `--referee decide` when starting the relay goes back to dev129. `mo_notake.on` and `mo_noworld.on` on any one game turn one half
+  of it off for the room, as before. The run header says `referee=3`.
+- The test files `mo_part.on` and `mo_world.on` now also work without a server's game. TESTING.md test 5.
+
+### Fixed
+
+- **The server's game could give its own fault to everybody (since dev123).** If it alone had an item, monster or block too many or too
+  few, both players outvoted it. But if one of them took long to look at that kind, it heard the other alone in between, and
+  one player alone does not outvote it. In a simulated room its fault went to both players. Now it waits for that look as well.
+
+### Limits
+
+- With two players the relay cannot know who is right. A life beats a death. Everything else goes by who had no dropout or repair in the last
+  20 seconds, and then by the room host's game.
+- Everybody dead on one game only is put right within the three seconds that its engine takes to end the run. If that game's connection
+  or the right game's fails for longer just then, or the others go through the door in that second, the run ends for that player
+  alone, as before.
+- While somebody's packets have stopped nothing is compared, up to the 8 seconds after which they are out of the run.
+- Not put right, as with a server's game: what hangs on other things (a monster with something in its hands, tamed
+  mounts), shops, traps with parts, and what a monster is up to beyond its place and speed.
+- The rollback revision stays **20**.
+
+## 2.0.0-dev129
+
+**A room plays without the third game.** Second of six steps. Where no server's game is in the room, the relay now
+decides, from what the players' games report: where a door leads and with what, and during a level everybody's
+bombs, ropes, health and gold and where they stand. A game that is wrong puts itself right. A floor that came out
+differently is loaded again. With a server's game in the room nothing changes. This needs relay **1.0.33** and
+dev129 on every game. It has run in simulated rooms only.
+
+### Evidence
+
+- Until now a room of players only was never corrected. In a simulated room of two with dev128, three bombs too
+  many on one game were still there on the next floor, and a door at which one game had another seed led to
+  two different floors.
+- With dev129 in the same rooms, 2 to 4 players: bombs and ropes are right after 0.1 to 2 seconds, health, gold and a
+  spelunker in the wrong place after 2.1 to 4, because the games are compared every 2 seconds. Another floor is
+  loaded again and is alike then. Doors open as fast as before. With three players and one line that is 150 ms slower
+  each way they take 0.1 seconds longer.
+- While all games agree, none is written to and the relay says nothing to them. A run is the same
+  frame by frame with the relay's word and without it.
+- Hundreds of random stories in simulated rooms (2 to 4 players, faults, lost and late packets, restarts, somebody
+  leaving) and three independent reviews found the faults below. Each one has a test now that fails without its fix.
+
+### Added
+
+- **The relay decides (`refv=2`)** by the rules of dev128: most of the games, and where they split evenly, alive before
+  dead, then whoever had no dropout or repair in the last 20 seconds, then the room host. It tells only the game that is
+  wrong, and says what was right at the judged frame. The game adds the difference to what it has by then, so what
+  was thrown, picked up or walked since stays.
+- **Doors.** All load one floor with one seed. Bombs, ropes, health and what somebody holds, rides or wears are put
+  right where a game had them otherwise. A player who is alive on one of two games is alive afterwards. Whoever
+  leaves at a door keeps nobody waiting.
+- **Floors.** Where the fingerprints of a new floor differ, a game that has the right one sends everybody there once
+  more, with "resyncing to floor". Where that did not help twice in a run, it is not tried again in that run.
+- Whoever has just joined a run has no say for 20 seconds beside those who were in it. They have it from somebody else's
+  game, so two of them who lack the same are no majority.
+- If the server's game steps out of a run, the relay takes over at once, also at a door where everybody waits. If it
+  comes back, it decides again.
+- `--referee log` when starting the relay goes back to dev128 (it judges along and writes it down), `--referee off` looks
+  at nothing. The run header says `referee=2`, `1` or `0`.
+- Two files for a test, `mo_count.on` and `mo_door.on`, and `mo_nudge.on` now also works without a server's game.
+  TESTING.md test 5.
+
+### Fixed
+
+- **Two games could wait for each other for ever at an exit (since dev127).** If one player's last packets before a
+  door were lost, the others went through and that one stood on the old floor. Both sides then said that they
+  were only being held up, so nobody asked for the floor again. Now the relay fills in what is missing, and the one
+  left behind follows after about 3.5 seconds, without loading the floor again.
+- **A restart pressed at the wrong moment could take one player elsewhere alone.** It takes everybody's vote, so the
+  press is cancelled, but by then it had overwritten where the game was going. Pressed on the transition, that game
+  went back to the floor it came from. Pressed as the party left a floor, it stayed there. Pressed in the first three
+  seconds of a run, or of a floor that had been loaded again, it went to 1-1 without a vote.
+- **Whoever joined a run had everybody without mount, held item, power-ups and Kapala blood on their own game.** One
+  field of the hand-over, the elixir, was read as a number and is none. That ended the reading there. The same on a
+  floor that is loaded again. Now everybody has there what they came to that floor with.
+- **A floor loaded again could give the gold of the floors before twice** to somebody who had died on one of them. So
+  did everybody's games when somebody joined a run.
+- **Whoever joined a run had none of the gold that was found on the floors before**, for anybody, until it was put right
+  some seconds later. It comes along now.
+- **With a test player and no server's game, every door took 20 seconds.** It is quick now.
+
+### Limits
+
+- Not yet between players, and next: one who is dead on one game only during a level, a curse, poison and what somebody
+  carries during a level, monsters, items and blocks. At a door all of that but the last three is put right.
+- With two players the relay cannot know who is right. It goes by the rule. If the room host's game is the wrong one, both
+  have it wrong afterwards, and the same.
+- If a hosted mod keeps something for itself that no floor brings along, two games can build another floor from the same
+  seed again and again. The relay has it loaded again twice in a run and no more.
+- Should one game alone leave a transition for something that is no level, it goes there alone.
+- The bundled test player has no game, so it is in no comparison. It is waited for at doors as before.
+- The rollback revision stays **20**.
+
+## 2.0.0-dev128
+
+**The relay judges along.** First of six steps to rooms that need no third copy of the game. The relay now
+compares what the players' games report, works out by itself which of them is right, and **writes that
+down next to what the server's game decided**. Nothing in play changes. This needs relay **1.0.32** and
+dev128 on every game. It has run in simulated rooms only.
+
+### Evidence
+
+- The owner played dev127 (room UNUJ, two players and the server's game, Spelunky 2.5, `mo_late.on` on player 1,
+  1-1 to 1-4) and said that it "worked really well". The connection failed 13 times on purpose. None of the
+  frames that the relay decided had been played otherwise before. The late game had caught up 1.4 to 2.1 seconds
+  after the short failures and 4.4 to 6.0 seconds after those of three seconds. Nothing had to be put right, and
+  no door changed anything.
+- Dev120 was as clean over 19 levels (room SDKY). So the players' own games agree nearly all the time,
+  and what a referee needs is in the messages that the relay passes on anyway.
+- In simulated rooms every game is sent the same messages at the same moments with the relay's
+  referee and without it: 2 and 4 players, 3 with faults, restarts on the same seed, somebody leaving, the server's game
+  dying and coming back, on good lines and on bad ones.
+
+### Added
+
+- **`server/referee.py`**, the rules. The most games are right. Where they split evenly: alive beats dead, then a game
+  that just had a dropout or a repair loses, then the room host's game wins. It judges
+  life, places, health, bombs and ropes, gold, curse, poison, what is held, power-ups, items, monsters and blocks at every
+  check, the way out at every door, and the fingerprint of every new floor.
+- **Lines in `server/relay_log.txt`** that begin with `referee:`. One for each floor, one for the whole run, and
+  one for each check at which something differed, up to 40 for a floor. SERVER_MODE.md says how to read them.
+- Every player's game now tells the relay at a door what it would load next. The relay keeps that to itself.
+- `--referee off` when starting the relay turns it off. The run header says `referee=on`.
+
+### Fixed
+
+- One of our own tests proved nothing: that a server which came back decides the next door. It does.
+
+### Limits
+
+- The relay has no world of its own. Where two players' games differ it can only go by the rule. How often that rule takes
+  the side of the server's game is what this build is for.
+- **The relay now has two files.** Copy the whole `server` folder. With `server.py` alone it works as before and says at
+  its start that it compares nothing.
+- A room with the bundled test player has no referee: that player has no world to report. In a room without the server's game
+  it sees less: the players do not send places, conditions, things and their view of a door there yet.
+- The rollback revision stays **20**.
+
+## 2.0.0-dev127
+
+**One bad connection no longer holds everyone.** When a player's packets stop, the others play on. The
+relay repeats that player's last input, and their own game catches up when it is heard again. This
+needs relay **1.0.31** and dev127 on every game. It has run in simulated rooms only.
+
+### Evidence
+
+- The owner played dev126 on 23 December 2026 and called it good.
+- Every game plays a frame once it has everyone's input for it. So a player whose connection was gone for
+  a second stopped the game of all others for that second. In a simulated room with dev126 the others
+  stood still for 0.95 seconds of a 1-second gap and for 2.95 seconds of a 3-second one. With dev127
+  it is 0.1 seconds in both.
+- A connection that gets slower during a run slowed everybody down for good, because the input delay is
+  measured at its start. In the simulated room 0.1 seconds more each way meant 49 frames a second for all,
+  0.2 seconds more meant 32. With dev127 the others keep 59.
+
+### Added
+
+- **The relay decides a late player's input.** After 0.15 seconds without a packet it repeats their
+  last input for half a second, and then nothing is pressed for them. It sends that to every game, the
+  late player's own included, so all games still play the same frames with the same input. It works
+  in rooms without a simulation server too.
+- **The late game catches up.** It plays what it missed at several times the usual speed, without a load
+  or a save. What its player presses counts again from the moment their packets get through.
+- `mo_late.on` in a pack folder makes that game's connection fail on purpose, `mo_nocover.on` in any one
+  turns all this off for the room. The run header says `lateinput=on`.
+
+### Fixed
+
+- **A game that was gone for more than 4 seconds between two floors** was taken for stuck when it was heard
+  again, and everybody lost the floor to a restart. It only had to play on. Dev126 did that too.
+- **The last player left in a run** plays on when their connection fails, and the server's game never got the
+  input of that time, so it was lost for the rest of the run. Now it gets all of it.
+
+### Limits
+
+- **For the late player** it is no fun: their spelunker goes on with what it was doing for half a second
+  and then stands still, and they cannot see it. It can fall, or be hit. Nothing can give them that
+  time back.
+- **Only in levels.** At a door and on the way between floors everybody still waits for everybody.
+- A machine without any speed to spare cannot catch up. Then the others wait for it once, about as
+  long as they did before.
+- After 8 seconds without a sign of life a player is out of the run, as before.
+- For a moment around the start of a bad connection the late game may have played a few frames before it
+  hears that they were decided otherwise. The log counts them. In the simulated rooms this happened rarely,
+  and the server put right within seconds what came of it.
+- A game with `mo_rollback.on` is waited for as before.
+- The rollback revision is now **20**. Older verdicts no longer count. Only `mo_rollback.on` needs them.
+
+## 2.0.0-dev126
+
+**The server's way back gets the run of the installed Spelunky 2.5**, and a way back that cannot work
+is not tried over and over. The relay stays **1.0.30**, and dev126 is needed on every game. It has run in
+simulated rooms only.
+
+### Evidence
+
+- Room FTXT, 23 December 2026, the first test of dev125: two players and the server, Spelunky 2.5,
+  `mo_back.on` on the server. It stepped out on 1-1 as the test wants it, came in on 1-2 and on 1-3, and
+  both times its floor "generated differently from every player's". It never got back into the run.
+- The player who hosted sent both floors `without the hosted mods' run (fyi.spelunky-25-2:
+  /src/items/qilinQuest.lua:rapidQilinStates was not found)`. This version of 2.5 has no
+  rapid-fire Qilin any more, and this pack handed over all of the mod's run or nothing.
+- Without it 2.5 starts a run of its own in the server's game. Its public Beta.2, the version whose
+  code could be read, then picks one of four areas by chance. That fits the logs: the same seed, and
+  other entities from the first floor on.
+- The two players' own floors were the same all the time.
+- The players also reported that for one floor there were **no health and items in the top left**. None
+  of the logs says anything about that display, and **the cause is not known**.
+
+### Fixed
+
+- **What is known of a hosted mod's run is handed over to the server, and the rest is named in the log**:
+  `BACK: the hosted mods' run goes without what this build does not know`. One feature that a new
+  version of the mod does otherwise costs no more than itself. The server's floor is still
+  compared with the players' before it counts for anything.
+- **No hopping in and out.** Where the run of a hosted mod could not be handed over or put in, and the floor
+  came out different for it, the server stays in the camp until the next run. It used to go in and out
+  again on three floors.
+
+### Added
+
+- The log says once a floor how the game draws the health and items, and again when that changes for more
+  than two seconds: `HUD at 3:120: drawn, height 1.0, row 1 on, row 2 on`. If it is not drawn, the line says
+  whether the game or a mod keeps it back. It reads twice a second and writes nothing to the game.
+
+### Limits
+
+- Whether the server's floor now comes out the same with the installed 2.5 is for the next test to
+  show. If this version keeps something new that a floor is built from, the log will show different
+  floors although the run came across.
+- A **player** who comes back in the middle of a run still gets all of a mod's run or none, so with this
+  version of 2.5 they wait for the next run, as before.
+- The rollback revision is now **19**, because the code that hosts the mods changed. Older verdicts no longer
+  count. Only `mo_rollback.on` needs them.
+
+## 2.0.0-dev125
+
+**The server comes back into the run.** Until now a server that stepped out of a run, or whose
+game closed, was out until the next run from the camp. Now it waits in the camp and comes in at
+the next floor, and is the world host again a few seconds later. This needs relay **1.0.30** and
+dev125 on every game. It has run in simulated rooms only.
+
+### Evidence
+
+- The owner played dev124 on 23 December 2026 and called it good.
+- In room FVSF (22 December 2026) the server's game died in a load on the way out of 1-3. Since
+  dev116 the players go on without it within five seconds, but then nothing is put right any more
+  for the rest of the run. In rooms XWKS, XPUI and MHFA the server's game stopped near a load too.
+- A server's game that was started again did not get its old room back: it opened a new one, without
+  the players. With a fixed room code it was refused for as long as that room was there.
+- The tests can now play whole games of several machines in a simulated room. That also showed older
+  faults, below under Fixed.
+
+### Added
+
+- **The same room.** The server keeps an id in `mo_server_id.txt`. A game that is started
+  again gets its room back by it, with the players in it.
+- **Into the run at a later floor.** The relay asks the player who hosts the world for the run.
+  That game hands over what the engine and the hosted mods carry from floor to floor, from its next
+  load, with the engine's ten random streams. The server's game goes from the camp
+  straight to that floor. Nobody else is warped, waits or restarts anything.
+- **Nobody's reference until it has shown that it fits.** The server first plays along in
+  silence. Its floor must have come out like the host's, and its spelunkers must be where the
+  players' are at two checks in a row. That takes about four seconds. Then it is the world host
+  again, and players see "The server is back in this run".
+- If it does not fit, it goes back to the camp and tries again at a later floor, until three tries of a
+  run have failed. The players' games are not touched by that.
+- It also comes in at a later floor when it was not there at the start of a run, or not on the
+  players' screen.
+- `mo_back.on` in the server's pack folder makes it step out on purpose, ten seconds into floors 1, 4,
+  7 and so on, to see it come back. `mo_noback.on` in any one pack folder turns all of this off
+  for the room.
+
+The idea to carry the random streams along is from "Resume The Run" by polo5021
+(spelunky.fyi), which brings a saved run back: a warp steps them otherwise than a door does. No
+code is taken from it.
+
+### Changed
+
+- The room of a server stays open while the server's game is away. Before, the lowest player leaving
+  then closed it for everybody.
+- After it came back, the server steps out if a later floor of its own differs from that of the only
+  player. Otherwise two players or more still have to agree against it.
+- What a player who leaves on the screen between two floors was carrying now lies at the start of the
+  next floor. It used to be lost with that screen.
+
+### Fixed
+
+- **A player who leaves just as the screen changes** was gone from another frame on on each game,
+  depending on when it heard of it. Their things could then lie in different places, or on one
+  game only. A server that was still loading the floor built it without them.
+- A restart just as the screen changes left one number of the old run (`time_last_level`) different
+  between the games.
+
+### Limits
+
+- **Somebody or something has to start the server's game again** after it closed. From the main menu on
+  it finds its way by itself.
+- Not tried in the real game, above all with Spelunky 2.5: whether a floor comes out
+  the same for a game that comes from the camp. If it does not, the log says so and the run goes on
+  without the server, as before.
+- A hosted mod's run is handed over where this pack has a way to read it, as for a player who joins
+  in the middle. For any other mod the server tries without, and its floor decides.
+- Not onto the floor being played, only at the next door.
+- The rollback revision is still **18**. Verdicts from dev124 still count.
+
+## 2.0.0-dev124
+
+**Gold is put right during a level**, a block that comes back looks as it did, and a monster
+whose look differs is no longer left missing. This needs relay **1.0.29** and dev124 on every
+game. It has run in simulated rooms only.
+
+### Evidence
+
+- Room RAJY, 23 December 2026, dev123 with Spelunky 2.5 on three games, `mo_world.on` on PLAYER 2's
+  game and then on the server's. Moving, removing, breaking and rebuilding things in the middle of
+  a level all worked in the real game. Bombs and ropes after a revival had "no issues", so the bag
+  of dev122 is right.
+- **Gold:** the test put a gold bar on one game only. PLAYER 1 took it there before it was
+  removed. That game showed 500 more from then on. The same happened on the server's game. The
+  only comparison of gold there was looks at what a floor has given at its start, which is always
+  nothing, so a floor that ended different stayed different.
+- **The block:** a piece of mine wood came back, and looked slightly wrong. A block that breaks
+  leaves broken edges on the ones next to it, and the engine helper we used leaves such blocks alone.
+  Mine wood also has poles hanging on it, which go with the block.
+- **Two fish** that were gone on PLAYER 2's game never came back. The log says "does not look the
+  same" six times. What we made had another texture than what the level had made, and was
+  taken away again. Which texture it was, the log did not say.
+
+### Added
+
+- Every two seconds the games compare the gold of all four players, the dead included, and
+  what the shops took and gave. What differs in the same direction at two checks in a row is put
+  right, so about two to four seconds after it happened. Gold picked up or spent since is kept.
+  The server is right, unless two or more players all agree on another number. Then the
+  server takes theirs.
+- What the floors before had left different is put right too, on the next floor.
+- The log says `GOLD differs` and `GOLD from the server`, and the run header `servergold=on`.
+
+### Fixed
+
+- A block that is put back gets the other game's texture, tile, direction, edges and poles, and
+  the four blocks next to it get the edges they have there.
+- A thing or monster that is put back gets the other game's texture. A hosted mod may make
+  another sort of it by chance: that is tried twice with other random numbers, and then it is
+  kept and given the right look, instead of being taken away.
+- Textures that mods define can have different numbers on two games. They are now compared by what
+  they are.
+
+### Limits
+
+- A texture this pack did not define itself, another script's for example, is neither asked about
+  nor copied, because a wrong number can close the game. The thing is there, with its usual look.
+- Such a monster is right in place, health and look. What a hosted mod keeps about it in
+  its own code is not copied.
+- Whatever else a hosted mod hung on a block is not put back with it.
+- The list of treasures on the screen between two floors is not changed, only the gold.
+- The rollback revision is still **18**. Verdicts from dev123 still count.
+
+## 2.0.0-dev123
+
+The server **puts the rest of the world right too**: items, monsters, mounts, push blocks and
+blocks that are not the same on one game. Until now it only wrote that down. This needs relay
+**1.0.28** and dev123 on every game. It has run in simulated rooms only, and dev122's fix for
+wrong bomb and rope counts is in it.
+
+### Evidence
+
+- Room SDKY, 23 and 24 December 2026: on 4-1 the server had three gold bars where both players
+  had one stack somewhere else, for the rest of the floor. That very case is now a test. It
+  fails on dev122 and is put right on dev123, about two seconds after it is first seen.
+- In the same room every game stopped comparing the world on 7-1 and 7-2, because one kind of
+  thing took up to 11 ms.
+- In room GJYD the bubbles one can stand on differed between every pair of games, always.
+
+### Added
+
+- When the same difference shows at two looks in a row, two seconds apart, the server tells the
+  wrong game what to do: a thing goes, comes, moves back, a monster dies there too, a block is
+  broken or comes back. Nobody waits for it.
+- The server is right, unless there are two or more players and all of them have it the same
+  other way. Then the server puts its own world right. What it has not got it gets from a player.
+- What somebody picked up, threw, moved or bought in the meantime is left to them. Nothing is
+  put into a wall, on top of anybody, or taken from under them.
+- Monsters that walk are moved by the distance between the two games. One that walks on one game
+  and stands on the other gets the other's place, speed and way of walking.
+- `mo_noworld.on` in **any one** game's pack folder keeps the whole room as before. It is read
+  when the room is made or joined. The run header says `serverworld=on` or `off`.
+- `mo_world.on` in a pack folder, a test: every ten seconds of a floor's first minute something
+  near a player goes wrong on that game alone. See TESTING.md test 5.
+
+### Changed
+
+- A kind that is slow to look at is looked at every fourth time instead of ending all looking.
+  Only one that takes 14 ms or more stops, and the others go on. The line `WORLD of floor` says
+  how long each kind took.
+- Blood, rubble and leaves are no longer asked about at every look, and the bubbles one can
+  stand on are left out.
+
+### Fixed
+
+- A block that was broken and built again at the same place no longer shows up as two
+  differences next to a real one.
+
+### Limits
+
+- Shopkeepers, bosses, doors, altars, traps with parts, things in a shop, and whatever somebody
+  holds or wears are left alone, and the log says so.
+- What never rests and never keeps its distance, such as fish a few hundredths of a tile apart, is
+  left alone.
+- A hosted mod's own code runs for a thing that is made on one game only, as it did on the
+  others earlier. If it then looks different from theirs it is taken away again.
+- The same thing is tried four times, or six for a type that moves about, and then left.
+- What a monster is up to beyond its place, speed and walking is not copied. It may part again.
+- The rollback revision is still **18**. Verdicts from dev122 still count.
+
+## 2.0.0-dev122
+
+Fixes **wrong bomb and rope counts after a spelunker was brought back**. Who dies in co-op
+leaves a bag with its bombs and ropes, and a death on one game only had left a bag on that
+game only. This needs relay **1.0.27** and dev122 on every game.
+
+### Evidence
+
+- Room GJYD, 23 December 2026, dev121 with Spelunky 2.5 on three games, `mo_part.on` on the
+  server. PLAYER 1 was dead there alone at 1:600 and was brought back at 1:611, 67 ms of
+  waiting. **`spawn_player` during a level works in the real game.** At the next check that
+  spelunker had 4 bombs and 4 ropes on the server and 2 and 2 on both players' games. The
+  count was put right one frame after the check. On the next floor the curse was put right too.
+- In room SDKY a player with 13 bombs and 2 ropes died, and the other went from 5 and 4 to
+  exactly 18 and 6. So the bag holds what the dead one had. The one brought back stood on its
+  own bag and picked it up: twice as much. A teammate walking there would have got it as well,
+  on that game alone, and later, which is why it came and went.
+
+### Fixed
+
+- The bags that lie on the floor now come along with the spelunkers, as they are on that exact
+  frame. A bag only the wrong game has goes, and one it has not comes, with the same in it.
+- A spelunker that has to die on the wrong game too leaves what it left on the others there,
+  not what the wrong game thought it had.
+- The engine may make a bag some frames after the death. So the game watches for a new bag, or
+  anybody with more than before, for 2.5 seconds after a life was changed, and asks once more
+  if it sees one. After a death it asks once more in any case. That is one more short stop.
+
+### Limits
+
+- A room with an older game or relay in it takes no spelunkers from each other at all
+  (`servertakes=off`), because an older game would not say that it has a bag.
+- Only this bag comes along. Other things that lie about are stage 3 of the plan.
+- With eight bags or more on a floor they are left as they are.
+- The rollback revision is still **18**. Verdicts from dev121 still count.
+
+## 2.0.0-dev121
+
+A game whose spelunkers are wrong now **takes the right ones, on an exact frame**. A player
+dead on one game only is brought back there, or dies there too. The same goes for a curse,
+poison, power-ups, a held item, and a spelunker that moves differently or is on the wrong
+layer. This needs relay **1.0.26** and dev121 on every game. It has run in simulated rooms
+only: bringing somebody back during a level has not been seen in the real game yet.
+
+### Evidence
+
+- Room SDKY, 23 and 24 December 2026, dev120 with Spelunky 2.5 on three games: one run from
+  1-1 to 7-2, 19 levels. Every floor matched, all 18 door decisions found nothing to
+  change, the server stayed to the end, and no spelunker was ever apart. It is the longest
+  clean run so far.
+- In that run one difference was found outside the spelunkers, on 4-1: three gold bars on
+  the server where both players had one stack elsewhere. Its cause is not known.
+- The message `refused a request to clear callback 772`, once on every game after 1-1, came
+  from this mod's own guard, not from Spelunky 2.5 failing. Nothing was lost by it.
+
+### Added
+
+- When a game is found wrong, it picks a frame just ahead and asks for the spelunkers as
+  they will be on it. It waits there for the answer, makes its own the same and plays on.
+  Nothing old is ever put on top of something newer. The others only wait with it, as for
+  any late input, for about as long as the server is behind plus one trip there and back.
+- Who is wrong: for alive or dead, what more of the games have, and alive where they are
+  even, at the first check. For the rest the server is right, unless two or more players
+  all agree on something else. That takes two checks in a row.
+- A server that is wrong takes from a player, where it used to leave the run.
+- When everyone is dead on one game only, it asks at once instead of at the next check,
+  because the game is about to end the run there.
+- `mo_notake.on` in **any one** game's pack folder keeps the whole room as before. It is read
+  when the room is made or joined. The run header says `servertakes=on` or `off`.
+- `mo_part.on` in a pack folder, a test: ten seconds into each floor one spelunker is dead,
+  cursed or poisoned on that game alone, in turn. See TESTING.md test 5.
+
+### Changed
+
+- Clearing a callback a second time is no longer an error on the screen. The engine does
+  nothing for it either. One the hosted mod never registered is still left alone, and only
+  the log says so, with the line in the mod.
+- The `Desync detected` message comes one check later in such a room, because the third
+  check is often the one that repairs.
+- Rollback revision is now **18**. Verdicts from earlier builds no longer qualify.
+
+### Limits
+
+- Only spelunkers are made the same. A held item is dropped, or picked up where one of its
+  kind lies about. None is made, and mounts and worn back items are left alone.
+- After three tries that did not hold, nothing more is taken for that reason until a check
+  finds it right again. What was done before dev121 is done instead.
+- Where every game has something of its own wrong, there is nobody to take from.
+- A game with no answer waits 2.5 seconds at most and plays on as it was.
+
+## 2.0.0-dev120
+
+Every game now rolls **the same dice** during a level, and the simulation server compares
+**the whole world**, not only the spelunkers. The comparison only writes logs so far. This
+needs relay **1.0.25** and dev120 on every game. It has run in simulated rooms only.
+
+The owner played dev119 on 23 December 2026 and called it good. The `mo_nudge.on` test
+passed both ways, on PLAYER 2's machine and on the server: the first corrections during a
+level seen in the real game.
+
+### Why
+
+- The engine rolls from ten random streams. Each game kept its own from the start of a
+  floor. One roll that only one game made moved that stream for the rest of the floor. In
+  room FVSF five of the ten had parted on 1-1 while the living player still matched.
+- After a floor starts, only spelunkers were compared. A monster, crate or block that only
+  one game had went unnoticed until somebody walked into it.
+
+### Added
+
+- At every simulated frame of a level all games set all ten streams to the same new
+  values, worked out from the run, the floor and the frame. A roll too many is forgotten by
+  the next frame, and so is one made while drawing the screen. Loads and transitions are
+  left alone, so floors are built as before. The run header says `shareddice=on`. It works
+  in rooms without a simulation server too.
+- Every two seconds each game counts and hashes its monsters, mounts, items, moving blocks
+  and blocks, one kind at a time. Where a player's differ from the server's, the server
+  asks that player which ones and its log names them, for example `WORLD 3:260 slot 2
+  monsters: MONS_SNAKE 10.00,100.00 hp1 here, 10.40,100.00 hp1 there`. Blood, rubble and
+  leaves are left out.
+- One line each at the end of a floor: `DICE of floor ...`, with the streams that were
+  also drawn from between two frames, and `WORLD of floor ...`, with how often each kind
+  was apart and the longest a look took.
+- `mo_nodice.on` in **any one** game's pack folder keeps the whole room on its own dice,
+  as before. It is read when the room is made or joined.
+
+### Changed
+
+- `STREAMS at ...` and `prng streams differ` now compare what was rolled since the check
+  before, when the dice are shared.
+- The relay sends the new questions and answers only to the game they are for.
+
+### Limits
+
+- A game with a monster too many still rolls otherwise **within** each frame, so worlds
+  that have parted are not brought back together by this. That is what comes next.
+- Whether different rolls are what makes real rooms part is not proven.
+- Nothing the comparison finds is put right yet.
+- A game on which one look takes 4 ms or more three times stops looking for that floor.
+- Rollback revision **17** still applies.
+
+## 2.0.0-dev119
+
+The simulation server now settles **where a spelunker is** during a level, without
+rollback. Every game needs dev119. The relay stays at **1.0.24**. This has run in
+simulated rooms only. The owner played dev118 on 23 December 2026 and called it good.
+No logs came with that.
+
+### Why
+
+- A player's game that had a spelunker in another place was told so every two seconds,
+  and without rollback it only wrote that down. The games stayed apart until the door.
+- A server that alone had one in another place left the run after three checks, even
+  when moving that spelunker was all it took.
+
+### Added
+
+- Each position check also says exactly where every living spelunker is and how it
+  moves. When the server finds the same spelunker elsewhere at **two checks in a row**
+  (two to four seconds), it says where its own was. The player's game adds the **distance** at that
+  frame to where the spelunker is now, so steps taken since then stay. A rider is
+  moved with its mount.
+- The same the other way: when every player agrees and the server does not, the server
+  puts its own spelunker where theirs is and stays in the run.
+- It is only done while both games move the spelunker alike (same state, speed, layer
+  and mount), otherwise at a later check. It never puts one into something solid, or
+  moves one that is dead, holds on to something, or is on its way through a door.
+- `PLACED by the server ...` in the log of a game that was put right, `not placed: ...`
+  with the reason where it was not.
+- `STREAMS at ...` in the server's log: the first check at which a player's game had
+  drawn other random numbers while every spelunker still matched. This is where games
+  start to part, and it should help to find out why.
+- `mo_nudge.on` in a pack folder, a test: ten seconds into each floor that machine
+  moves one spelunker a tile or two on its own game, so you can watch it being put
+  right (TESTING.md test 5).
+- `mo_noplace.on` in the **server's** pack folder switches all of it off for the room.
+
+### Changed
+
+- The server leaves over positions after three checks only when it cannot be put
+  right. If its spelunker is merely moving differently at that moment it waits for up
+  to six. It also leaves after being put right three times with no check in agreement
+  in between.
+- Auto Resync Floor, where the room has it on, restarts a floor only when the
+  spelunker cannot be put right in place.
+- A correction with rollback no longer throws the camera to the corner of the map.
+  Overlunky's `set_position` gives a camera that follows the entity the distance as
+  its place.
+
+### Limits
+
+- What made the games part is still there. A crate or a monster only one game has can
+  push them apart again. After three corrections in a row that did not hold, a
+  player's game rests for three checks and then tries again.
+- A spelunker dead on one game only, on the other layer, or on a ledge, rope or another
+  player's back stays as before. So does what it holds.
+- With one player and the server there is no majority, and the server's place counts.
+- With rollback corrections on, a player's game takes those instead. Rollback revision
+  **17** still applies.
+
+## 2.0.0-dev118
+
+The simulation server now settles **health** during a level, where health is all that
+differs. This needs relay **1.0.24** and dev118 on every game. It has run in simulated
+rooms only. No room has shown this difference by itself yet.
+
+### Why
+
+- Health is in the position checksum. A spelunker with one heart more on one game made
+  that game a different world. The player was sent a position correction that ordinary
+  play does not take, three checks could restart the floor for a room that had opted
+  in, and a server that differed alone left the run. The heart itself stayed wrong
+  until the door.
+- A server that both players outvoted on bombs or ropes kept its own count (dev115).
+  The door then gave **its** count to everyone.
+
+### Added
+
+- `healthv=1`: the message that carries bombs and ropes carries health as a third
+  number. The server tells a player who alone differs, and the player adds the
+  **difference** at that frame to what the spelunker has now. A hit or a cure since
+  then survives.
+- It takes the same kind of difference at **two checks in a row**, so about two to four
+  seconds. A poison tick or a mod's timer that reaches one game just before a check and
+  another just after it is no difference, and answering it could take a last heart.
+- It never kills and never revives. A spelunker dead on one game only still goes
+  through the position checks, as before.
+- `serverhealth=on` in the log header. `SUPPLIES` lines name health too.
+
+### Changed
+
+- When every player agrees on another count, the server takes theirs: health after two
+  checks, bombs and ropes at once. It no longer leaves a run over health alone.
+- While the server settles it, a health difference does not raise the "Desync detected"
+  popup. The log still has it.
+
+### Limits
+
+- **Most hits are not covered.** A hit that lands on one game only also throws the
+  spelunker, so the positions differ and the position checks have it. This is for cures,
+  poison and mods that change health where the spelunker stands.
+- The cause stays: a turkey only one game has is still there. Poison, curse and mount
+  health are not compared during a level. If poison itself is more than two seconds
+  apart between two games, a correction can come before the late tick, and that heart is
+  lost until the next correction.
+- The players' own checksum is unchanged. With an older relay, or without a simulation
+  server, everything is as on dev117. Rollback revision **17** still applies.
+
+## 2.0.0-dev117
+
+The server's crash files and Windows report for room FVSF arrived. This build
+removes the likeliest cause **on the simulation server**. Relay **1.0.23** is
+unchanged.
+
+### What the files say
+
+- Windows: `Spel2.exe`, BEX64, exception `c0000409` with data `7` in
+  `ucrtbase.dll`. That is the C runtime's `abort()`: the game ended itself, as a
+  program does after an error nothing caught. It did not read bad memory at that
+  moment.
+- `crash_frame.txt`: `OUT load:PRE_LAYER_DESTRUCTION 0 | sim 5:801`, the line
+  NQQR left on dev97. The engine was destroying 1-3's entities.
+
+### The likeliest cause
+
+- Overlunky calls a mod's sound callbacks on the audio thread. In its source each
+  call first **copies the callback, with a reference into the Lua state, without
+  the Lua lock**, and drops the copy after letting the lock go. The main thread may
+  be running Lua then. In a teardown it is dropping the references of every
+  destroyed entity's hooks and `user_data`, without the lock as well. The first
+  has been there since 2021.
+- A small program with that locking and the same sol2 and Lua 5.4 crashed in 14 of
+  14 runs of a few seconds, 6 of them with no teardown at all. Some ended in an
+  uncaught error and `abort()`, as here. One reported a corrupted heap, as Windows
+  did for room BSKU. With the lock held, or without a sound callback, none of 6
+  crashed. Its rate of sounds is far above the game's.
+- All three games in FVSF had 38 hosted sound callbacks registered.
+- This fits what was seen. It is **not proven** to be what ended FVSF's game.
+
+### Changed
+
+- On a **simulation server** hosted sound callbacks are no longer handed to the
+  engine. Nobody hears that game. The mod gets the ids the engine would have given
+  and can clear them, so its state stays the players'. The floor block says
+  `set_vanilla_sound_callback +38 (kept from the engine)`.
+- `mo_soundhooks.on` in the server's pack folder hands them over again. Use it if
+  the server starts to step out of runs with this build.
+
+### Limits
+
+- **Players' games are unchanged and still exposed.** Without its sound callbacks a
+  mod sounds different, so that needs the owner's decision. The lock itself can
+  only be fixed in Overlunky and Playlunky.
+- A mod that changes gameplay from a sound callback would now do so on the players'
+  games only. Those callbacks run at a different moment on each machine, so such a
+  mod could not stay in step anyway.
+- Callbacks a mod puts on a sound it plays itself (`sound:set_callback`) still run
+  on the audio thread. Overlunky moves those instead of copying them, and drops them
+  without the lock.
+- Dev116 said a teardown marks each hosted callback. It marks those registered
+  through the global functions. A hook a mod puts on an entity itself leaves none.
+- Rollback revision **17**: an earlier PASS no longer counts. Ordinary play does not
+  use one.
+
+## 2.0.0-dev116
+
+Room FVSF ran dev115 twice. In the first run the simulation server left on 1-1.
+In the second its game closed as everyone left 1-3, and both players were left
+standing at the door.
+
+### Fixed
+
+- **The server left over a dead body.** Player 1 had died on all three games. From
+  1:1560 the body lay up to three tiles away on the server, in and out of a pool.
+  The living player's record was the same on every game in all three checks. The
+  position check counted the body, so after the third the server stepped out. Now
+  the check covers who is dead, and not where a body lies or whether it is still
+  there. A body can no longer cause a step-out, a correction, a floor restart or a
+  desync warning. A living player who differs still counts as before, and so does
+  one who is dead on one game and alive on another.
+- **Players were held at the door when the server's game died.** The server had
+  just said it was loading, which gives any game 60 seconds of silence. The relay
+  kept it as world host, and the door waits up to 20 seconds for its decision.
+  Relay **1.0.23** gives a server hosting a run **5 seconds** of silence, counted
+  only while every player's game is heard from. Then a player becomes world host
+  and the door opens. A floor that is slow for everybody does not count against it.
+- A server that was only slow stays in the room, is told, ends that run and hosts
+  the next one. Players still get the full 60 seconds for a load.
+
+### Added
+
+- `BODY at 1:1560: p1 ... here, ... on slot 1 | prng streams differ: ...` in the
+  log, once a floor, when every living spelunker matches and a body does not.
+- With `mo_trace.on`, a level's teardown marks each hosted callback it runs. The
+  last line of `crash_frame.txt` then says which one was running, or which had
+  just returned to the engine.
+
+### Not found
+
+- **What closed the server's game.** Its log ends at `load: PRE_LAYER_DESTRUCTION
+  0`: the engine was taking 1-3 apart. The three worlds agreed until then and both
+  players' games went through the same load. Room NQQR (dev97) lost a player's game at the
+  same point and room UVLQ (dev78) one somewhere in a teardown, so it is older than
+  dev115. It can happen again. This build keeps the players going when it does.
+- **What parted the two players in the first run**, between 1:2760 and 1:2880, a
+  thousand frames after the server had left. With the server gone nothing could settle it. Both
+  then died, which ended the run and took everyone to the camp.
+
+### Limits
+
+- Simulated rooms run the shipped Lua through the Python relay. The relay was also
+  run on real sockets with a server that goes silent in a load. **None of this has
+  been tried in Spelunky 2 yet.** Rollback revision **16** is unchanged.
+
+## 2.0.0-dev115
+
+Room CNKE ran dev114 on all three games. All 17 floors matched, the
+simulation game sent 15 door decisions and neither client needed a change.
+No desync was logged. This build adds the first server decision that is
+applied **during** a level.
+
+The position check covers each spelunker's position, health, layer and mount.
+In a simulated room with matching positions, one game had an extra bomb. The
+old check said nothing, and only the next door put it right.
+
+### Added
+
+- The simulation game now decides how many **bombs and ropes** each living
+  spelunker has. Every 120 frames, players send their counts with the existing
+  position check. If the positions match and the counts differ, the server
+  sends its counts for that frame. No rollback file, save, replay, floor
+  restart or extra wait is involved.
+- Players apply the **difference at the checked frame** to what they have now.
+  A bomb thrown or picked up while the answer was on its way is kept.
+  Duplicate and late answers cannot apply the same difference twice. A lost
+  answer is replaced at the next check, two seconds later. A replay that goes
+  back past a correction applies it again on the same frame.
+- Relay **1.0.22** enables this when every participant supports it and accepts
+  it only from the simulation game hosting the current run. The run header
+  shows `serversupplies=on`. A change is logged as `SUPPLIES from the server`
+  on the player and `SUPPLIES differ` on the server.
+
+### Limits
+
+- This corrects the count and nothing else. A pickup that exists in one game
+  only, or a bomb that only one game threw, is still different.
+- If two players agree with each other and not with the server, nobody is
+  changed during the level. The next door still uses the server's counts.
+- A player whose positions differ too is left to the existing recovery. A
+  spelunker that died or was revived since the check is not changed.
+- The tests run the shipped Lua for three games through the Python relay with
+  a simulated engine. **This has not been tried in Spelunky 2 yet.** CNKE
+  recorded no supply difference to correct, so it does not show how often one
+  happens. Rollback revision **16** is unchanged.
+
+## 2.0.0-dev114
+
+The players reported clean restarts and play through World 2 on dev112.
+Dev113 put the simulation game in charge of the destination, seed and
+basic supplies. In a three-game test a client could still carry different
+equipment through the same exit. No new live failure was reported.
+
+### Added
+
+- The simulation game decides which held item, mount, power-ups, poison
+  timer, curse, elixir and Kapala blood each player carries through an
+  ordinary exit. Clients correct differences once before loading. This uses
+  the existing `floor_go` message and adds no checkpoints or round trips.
+- Relay **1.0.21** enables the extra data when every participant supports
+  it. The run header shows `servergear=on`. The relay logs how many records
+  it accepted and clients log how many they checked as `gear=N`.
+
+### Fixed
+
+- In the simulated disagreement the client now recovers the missing item
+  and mount with their metadata, removes a stale power-up and matches the
+  server's effects. The matching client makes zero inventory writes.
+  Incomplete records cannot clear a player's equipment.
+
+### Evidence and limits
+
+The Lua and Python tests cover the transfer, unavailable fields, malformed
+messages and fallback to the basic door. In a local UDP test with four
+simulated players, one missed the first decision. The retry delivered it
+and all four matched the server. Live play still needs verification.
+This change covers ordinary level exits. Mid-level recovery, companions,
+money and rollback remain unchanged. Rollback revision **16**.
+
+## 2.0.0-dev113
+
+The players reported successful restarts and play through World 2 on
+dev112. In the earlier QVVL run on dev111, both players reached generation
+before the simulation game's seed arrived on all six transitions from
+1-1 through 2-3. Those floors matched. The timing showed where the server
+could take responsibility for the next floor while everyone was still at
+the door.
+
+### Added
+
+- The simulation game now decides the destination, adventure seed before
+  the load, and each active player's transferred health, bombs, ropes and
+  time of death. Clients apply differences once as the door opens. The
+  engine takes its usual seed step and handles revivals. No new checkpoints
+  or per-frame packets are needed.
+- Relay **1.0.20** checks the current simulation host, run ID, screen,
+  player readiness and data bounds before accepting one `floor_go`.
+  Waiting joiners and departed players have no vote. The bundled test
+  player follows a real player's vote. A handoff lets players continue
+  with the ordinary barrier.
+
+### Fixed
+
+- A player can use the confirmed decision even if an early readiness
+  message arrived before its local transition. The relay stops forwarding
+  duplicate votes after accepting a decision. Old votes and decisions
+  cannot carry over when the same door repeats after a restart.
+
+### Evidence and limits
+
+Automated tests run the Lua transition code in three simulated games
+through the Python relay. One client starts with a wrong branch, seed,
+death record and supplies. The next floor agrees after a single engine
+step. A matching client never resets its seed. In a local UDP test, all
+six loads through 2-3 agreed even when one player missed the initial
+decision at two doors and waited for retransmission. Live door timing, branching
+exits and revivals still need test 5. Non-level exits and unavailable
+destinations use a release without edits. Ordinary runs on relay 1.0.19
+keep the older door behavior. Rollback revision **16** is unchanged.
+
+## 2.0.0-dev112
+
+Room QVVL ran dev111 on all three games. The three headers and the relay
+startup line show **relay 1.0.18**. It had no run IDs. The seven floors to
+2-3, the Quick Restart after death and the Instant Restart all had matching
+floor digests across the room.
+
+On the first restart's 1-1, player 1 reached offset 229 before the next
+start. With a six-frame delay the last input was due at 234. On the new
+1-1, player 2 and the simulation server were waiting for slot 1 at frame 6
+with **31 frames spanning 0 to 234** already buffered. Six were the neutral
+opening. The new run could not have supplied the other 25 yet. Both runs
+numbered their first screen 1. Dev111 kept the first input received for
+each frame, so old arrivals could block the new inputs.
+
+At the first recorded position mismatch (1:240), each player's own
+character differed from the server's copy and the other character agreed.
+The third mismatch triggered the alarm at 1:480. Prediction was off.
+
+### Fixed
+
+- Dev112 rejects the old relay on connection. Install the pack on all
+  three games, stop the previous Python process and start the bundled
+  **relay 1.0.19**. Check the latest startup line in `server/relay_log.txt`.
+- The game waits for the join reply before applying early events. A run
+  starts only with the relay's ID for that specific start. The bundled
+  test player now negotiates and checks IDs too.
+- Each run header has `inputepoch=`. The position alarm reports the
+  disagreement without guessing its cause.
+
+### Evidence and limits
+
+Four overlapping old packets reproduced the 31-frame buffer on 1.0.18.
+With synthetic button values, old inputs won at 210–234. Relay 1.0.19
+rejected all four packets. The logs do not record exact button values.
+Stream c8 also differed at engagement on five earlier floors that played
+without an alarm. Hosted Lua state sizes already varied before the restart.
+Neither observation identifies the action that first changed movement.
+Repeat test 5 in game. Rollback revision **16** and relay **1.0.19** are
+unchanged. Ordinary play needs no rollback file or drills.
+
+## 2.0.0-dev111
+
+Use **relay 1.0.19** and **dev111** on every game, including the simulation
+server. The last playtest was reported smooth. In the earlier SWTL logs, a
+single hosted Lua capture averaged 139–160 ms near drill 35. Capturing that
+state every two frames would overwhelm the 16.7 ms frame budget.
+
+### Added
+
+- The relay sizes input delay from the active players. With three stable
+  recent ping measurements per player it uses one frame of headroom and a
+  three-frame minimum. Two steady 50 ms links go from six frames to four.
+  Everyone receives one delay for the run. This works without rollback.
+- Players can ask the relay to repair a missing input after a 200 ms stall.
+  The relay enforces the current world host's authority over floor seeds,
+  warps, money and rejoin state. Only the active simulation server sends
+  corrections and progress beacons. Players still simulate every frame.
+- Optional `predict=4` now saves on demand in preallocated slots. With
+  inputs ready, prediction takes zero saves. A known slow checkpoint or
+  replay disables new guesses. The hosted Lua walk can stop early, and an
+  incomplete save is discarded. The 6 ms save and 16 ms replay limits are
+  soft. A native save or a replay already in progress can still take longer.
+- `input timing` in each desync log shows the negotiated delay, completed
+  waits, time waiting and predicted frames. See TESTING.md tests 5 and 12.
+
+### Fixed
+
+- Resends could contradict the relay's input history or move the departure
+  cutoff backward. The first accepted value now drives live delivery, repairs
+  and departure tails. A new run ID protects against delayed packets after
+  restarts and roster changes.
+- Repairs and departures resolve outstanding guesses. Later inputs can no
+  longer leave a hole behind the prediction window. A pending replay keeps
+  its speculative checksums private.
+
+### Still open
+
+The fake gate's 300-update late-input test took 33 prediction saves versus
+212 on dev110 and reached the same final world as lockstep. This counts
+saves, not milliseconds in the game. Real controller latency, the effect of
+jitter and the cost of native saves still need a live comparison. Full world
+simulation remains on every machine.
+
+Rollback revision **16** requires a fresh PASS for prediction or corrections.
+For ordinary play leave `mo_rollback.on` absent. The new relay features need
+no drills.
+
+## 2.0.0-dev110
+
+From room SWTL on dev109. Both players and the simulation server started together.
+Their hosted run digests differed before PRE_LOAD_SCREEN and matched after it.
+All 14 floor seed and entity digests matched on all three machines. No position
+mismatch, server correction or crash was reported. The relay stays at **1.0.18**.
+
+Both players passed 34 drills. On drill 35, both replays first differed at
+23:2449, frame 49 of 119. At 23:2519 only LEVEL_DECO (8) differed. No entities
+changed, appeared or disappeared between the two final snapshots. Both players
+restored the original world and continued in lockstep.
+
+### Added
+
+- **SETTINGS → AUTO RESYNC FLOOR** lets a party recover from persistent position
+  drift without enabling rollback. Off by default. With a simulation server and
+  every player opted in, three consecutive checks must single out the same
+  player. The server and all other players must agree. If that player cannot
+  use rollback corrections, the party can restart the current floor together.
+  This costs everyone their progress on that floor. Limited to once per floor.
+- A replay that differs only in random streams now names them in the FAIL
+  verdict. The detailed report says which side moved since the last matching
+  reading when both readings are available. A stream can influence a future
+  spawn, so LEVEL_DECO still counts.
+
+### Fixed
+
+- In rooms of three or four players, the server could judge the frame as soon as
+  two players disagreed and miss a later player's correction. It now waits for
+  all active players. Checksums carry a run token to reject late reports from
+  the previous run.
+- While qualifying for rollback, keep only checkpoints needed for scheduled
+  drills. At drill=10 this saves four captures per ten seconds of continuous
+  play. In SWTL the two players averaged about 139 and 160 ms per Lua capture
+  near drill 35. Once corrections are active every judged frame is kept.
+
+### Still open
+
+The logs do not identify the code that drew from LEVEL_DECO. Both clients
+saw quicksand effects in that interval, but no per-draw trace tied them to
+the stream. BSKU's native crash did not recur in SWTL. The new fallback has
+been exercised against simulated peers and still needs real gameplay.
+
+Rollback revision **15**. Six fresh identical drills qualify a player for
+rollback. Ordinary lockstep and Auto Resync Floor need no drills.
+
+## 2.0.0-dev109
+
+From room BSKU on dev108, with two players and the simulation server. The relay
+stays at **1.0.18**. Use **dev109** on all three games.
+
+- The first 1-1 had the same adventure seed and all ten random streams matched at
+  `gen[pre]`. By `gen[post]` the worlds differed. Player 1 spawned at (6,117)
+  with water on the floor and 61 hosted level callbacks. Player 2 and the server
+  spawned at (9,118) on a dry floor with 49 callbacks. Their entity fingerprints
+  matched. The server sent four corrections to player 1, who had no current PASS.
+- An instant restart on a new seed brought all three games together. Player 1's
+  27 drills and player 2's 28 all came back IDENTICAL. The failed drill 16 in
+  the accumulated report belonged to an earlier run. Both players earned PASS.
+- On sequence 25, player 1 lost their last health at frame 407. Drill 27 ended
+  at 719. At 809 all three games lost the body at the same position. Player 1's
+  game stopped there. Player 2 waited at 816 until the relay dropped slot 1.
+
+### Fixed
+
+- A hosted mod could take its first rolls from the previous screen before the
+  usual floor reseed. On a fresh network run, LOADING, PRE_LOAD_SCREEN and
+  PRE_LOAD_LEVEL_FILES now start the mod's Lua random numbers from the agreed
+  run seed, separately for each event. The two pre-load passes share an engine
+  stream among their callbacks within each pass and put the original streams
+  back afterwards. LOADING uses the run seed even when the old worlds differ.
+- A restart vote can cancel a screen load. The entity hooks and user data used
+  by rollback now stay through the vote and the actual teardown. Old hook
+  callbacks and destructor watches cannot act on the next level's entities.
+- A player with corrections enabled who got a different map and then a position
+  correction requests a floor resync. Coordinates from the other map could put
+  a player inside terrain. A floor difference alone still causes no warp.
+  Late floor reports, warnings and regeneration requests carry the run token.
+- The first floor after a restart gets its own Lua size comparison and player
+  history even though its sequence number is 1 again. Waiting for a disconnected
+  player no longer makes the callback sweeper replace paused POST_UPDATE hooks.
+
+### Added
+
+- Compare the `first load:` lines in all three logs for the first difference in
+  the hosted run state. When the first floor and its hosted callbacks both
+  differ, the games suggest Instant Restart. Players still decide by vote.
+- Rollback reports mark the room, slot, run and revision. A failure from an
+  older revision is identified as outdated before displaying its reason.
+- With an empty `mo_trace.on`, the frame where a body disappears gets individual
+  callback marks (up to 512 calls). Other frames keep the light trace.
+
+### Still open
+
+The early random draws are a reproducible way to split a first load. BSKU did
+not record which draw or earlier state caused its split. A fresh game test is
+needed. Windows reported heap corruption (0xc0000374). The last trace mark was
+`IN+ mod intro.lua:518 PRE_UPDATE`, which names the first callback of a group.
+The game log ends at 13:48:25 with no stack trace. What corrupted memory, and
+whether the disappearance or a load was involved, remain unknown.
+
+Rollback revision **14**. The players need six identical drills again.
+
+## 2.0.0-dev108
+
+From room MHFA: 1-1 to 3-1 with the simulation server, on dev107 and the updated
+Playlunky. 2.5 loaded and ran on all three machines. The relay is still **1.0.18**.
+
+What happened, in order:
+
+- Both players' drills 1 to 15 came back identical, and their position checks agreed
+  with each other and the server through 2-1. The hosted mod's Lua state was the same
+  size on both players at every drill up to 2-1 (12,282 tables). At the first drill of
+  2-2 it was 10,738 tables on player 1's game and 12,856 on player 2's, with every
+  line of their two logs alike until then. From the second drill of 2-2 the entities
+  coming and going in a stretch differed between them.
+- At 11:2640 player 1's own spelunker was three tiles from where player 2 and the
+  server had it. The server corrected player 1: the first corrections taken in a game
+  test. The first held for two checks. The second, at 11:3000, put the spelunker five
+  tiles up, where it stood on the server, and ten frames later it was gone from
+  player 1's game.
+- Player 1's drill 16 then went back to the checkpoint of 3000, which was still the
+  world before the correction, came back "different", and wrote a FAIL verdict. The
+  next position check disagreed, and the floor was resynced ("rolled back to the start
+  of the level"). Player 1's rebuilt floor was one entity short of the server's (the
+  parachute of the spelunker it had lost).
+- The server's game stopped 28 frames into 2-3, in the level this time, with nothing
+  after it in its log. The relay dropped it a minute later.
+- On 2-4, with no world host, spelunker 1 came out of its coffin at a different height
+  on the two players' games, was gone from player 2's 144 frames later, and the
+  players' checks disagreed three times: the desync that ended the run.
+
+### Fixed
+
+- **Nothing a hosted mod held weakly was ever collected on a machine with rollback
+  on.** A capture held every field of every table, weak or not, and the last record of
+  each table was kept for the next capture to compare with. So a mod's weak caches
+  only grew, its state with them (10,278 tables at 1-1 and 13,622 at 2-3 in ZMAQ, a
+  capture 41 ms and then 88), and the mod went on finding in them what was gone on the
+  server, which keeps no saves. Two players' mod states could differ by what each
+  one's collector had or had not taken before the first save of a floor, as MHFA's
+  did. Now what a mod holds weakly a capture holds weakly: a weak value is walked only
+  where something else holds it, and what is kept under a weak key once the key has
+  been reached some other way. A load puts back the entries still alive.
+- **A drill after a correction went back to the world before the correction.** The
+  checkpoint a correction starts from is now kept again with the correction in it, so
+  a drill, or a second correction for the same frame, starts from the corrected world.
+- **A correction that cost a spelunker its life went on as if it had worked.** A
+  spelunker the server has, gone from this machine once the correction is made,
+  resyncs the floor at once: that world differs from the server's by more than its
+  spelunkers.
+
+### Added
+
+- **Every machine says how big the hosted mods' Lua state is at every floor**, the
+  server too, in the floor's block of `desync_log.txt`: `hosted mods' Lua state: T
+  tables, F fields and upvalues held strongly; W weak tables with E entries ...`. The
+  world host's count goes out with its floor fingerprint, and a machine whose count
+  differs says `HOSTED LUA STATE on seq N DIFFERS in size from the world host's`.
+  What a mod holds strongly follows from the play, so machines in step count alike:
+  the first floor that line appears on is where the mod's state parted. Until now only
+  each player's rollback report had the number, and the server had none.
+- **The first save's line counts the mod's weak tables**: `N weak tables, M of their
+  entries held as weakly as the mod holds them`.
+
+### Not found
+
+- **Why player 1's game parted from the other two on 2-2.** The mod's state differed
+  in size from the start of that floor; whether the weak caches were the cause or only
+  the first sign, these logs don't say. The new lines will, floor by floor.
+- **What stopped the server's game** (2-3 here, 28 frames in; leaving 2-1 in XPUI).
+  Its `desync_log.txt` has nothing after the last frame it logged. Its
+  `crash_frame.txt` and `crash_notes.txt` from that session would say what was running.
+- Why the floor player 1 rebuilt after the resync lacked the parachute the server's
+  had.
+
+Rollback revision **13**: MHFA's verdicts (revision 12) no longer count, so the drills
+run again.
+
+## 2.0.0-dev107
+
+From a test on dev106 after Playlunky updated: Spelunky 2.5 did not work properly.
+Playlunky's changelog for that update ends "Make global `state` and `prng` always use
+"local" versions of the data, to hopefully help with online compatibility". Checked
+against Overlunky's source (`lua_vm.cpp`, `populate_lua_env`; `prng_lua.cpp`). The relay
+is still **1.0.18**.
+
+### Fixed
+
+- **On the updated Playlunky every hosted mod read `state` and `prng` as nil.** Until
+  that update everything the engine gives a script was a field of the script's
+  environment. Now `state` and `prng` are not: the environment has a metatable whose
+  `__index` answers those two names, with the current heap's, afresh on every read.
+  The sandbox a hosted mod runs in read our environment with `rawget`, which asks no
+  metatable. So 2.5, hosted, stopped at its first `state.` (`attempt to index a nil
+  value (global 'state')`), on every machine and on every build of Modded Online, with
+  rollback or without. The sandbox now reads the field first and, finding none, reads
+  as a script does. It keeps nothing: the engine is asked again on every read, as its
+  change means it to be. On an older Playlunky this finds what it found before.
+
+  Modded Online's own code reads `state` and `prng` as ordinary globals and was not
+  affected. Of Overlunky's files this build leans on, the ones compared with their
+  state three days earlier are unchanged (`lua_backend.cpp`, `entity_lua.cpp`,
+  `deprecated_func.cpp`, `savestate.cpp`): entity hooks, `user_data` and save states
+  work as before. The update's other lines (`replace_drop`, injection flags) were not
+  looked into; Modded Online does not call `replace_drop`.
+
+### Not covered yet
+
+- As dev106: what stopped the server's game leaving 2-1 in room XPUI, and what a
+  capture of the hosted mod's Lua state costs. dev106's `user_data` fix has still not
+  run in the game with 2.5 working.
+
+Rollback revision **12** (the mod host is part of the code a verdict covers): verdicts
+of revision 11 no longer count, so the drills run again.
+
+## 2.0.0-dev106
+
+From room XPUI: 1-1 to 2-3 with the simulation server, on dev105. The relay is still
+**1.0.18**. The light trace held: the players never waited for the server (0 holds,
+against 40 in ZMAQ), and the server's game ran world 1 at 600 frames in 10 s. The
+spelunker lines of the three logs are the same, line for line, through nine screens
+(171 lines each): the three worlds agreed to the last frame of 2-1. Leaving 2-1 the
+server's game stopped on a black screen. Its log ends `<< preLoadScreen` at 9:1127, the
+relay heard nothing from it after that and dropped it a minute later, and the players
+went on without a world host. Both players' drills 1 to 10 came back identical. Drill
+11 (2-3) came back different, the same on both: an alien that had died in the first
+play was alive in the replay, and a snake the first play had was missing. A capture of
+the hosted mod's Lua state took 33 to 63 ms on one player's game and 47 to 99 ms on the
+other's.
+
+### Fixed
+
+- **A load left every entity's `user_data` as the stretch had left it.** Overlunky
+  keeps what a script puts in `ent.user_data` in a map of the script's own, by the
+  entity's uid, and erases an entity's when it is destroyed. A save and a load copy the
+  heap and the state's own `user_data`, and nothing of that map. dev102 took the one
+  for the other, and dev103 listed entity `user_data` as kept by Overlunky's save. It
+  is where a mod keeps what it makes of an entity. So after a load:
+  - an entity alive through the stretch kept its table as the stretch left it: a
+    replay started its counters, flags and timers from the end of the stretch, and a
+    drill that went home left them a second stretch on from the server's, the same
+    on every player;
+  - an entity destroyed in the stretch came back with none;
+  - one spawned in the stretch read the stretch's when the replay spawned it again.
+
+  Now the entity classes' `__newindex` is watched, as their `__index` is. Every save
+  keeps each entity's `user_data` by uid, and the tables' fields go with the hosted
+  mods' Lua state. Every load gives each entity of the save the value it had, clears
+  one the save did not have, and clears one whose entity is not there yet the moment
+  it is read. What the engine sets itself at a level's start (a player's, carried
+  over) is found by reading every entity once a screen. A hosted `ON.USER_DATA`
+  callback doesn't run for a load putting one back. No mod is named anywhere.
+  `userdata=0` in `mo_rollback.on` turns it off.
+
+  This fits each drill that came back different since dev103 (a monster dead in one
+  play and alive in the other), and the server parting from both players after drills
+  that had come back identical (ZMAQ). Whether 2.5 keeps its entities' state there is
+  not known from here: the report's new line says.
+
+### Added
+
+- **The report says how many entities have a `user_data`**: `entity user_data: the
+  first save found one on N entities (M of them the engine's own doing, found by
+  reading every entity once: X ms)`, and each drill `(entity user_data over its
+  loads: N put back, M cleared, K of entities not in the world loaded, L of those
+  cleared when read again; E entities have one)`.
+- **Each phase of a load is a line in every machine's `desync_log.txt`**: `load:
+  PRE_LEVEL_DESTRUCTION`, `load: PRE_LAYER_DESTRUCTION 0`, ... to `load:
+  POST_LOAD_SCREEN`, trace or no trace. XPUI's server log ends before its load's
+  teardown, and what could say how far it got was in `crash_frame.txt` and
+  `crash_notes.txt` on that box, which the next launch writes over.
+
+### Changed
+
+- **A ledge, a vine or a ladder is not something a spelunker rides.** XPUI's server
+  said `riding nothing -> FLOOR_GENERIC` and the like 150 times in nine screens,
+  against 21 lines about health, layers and held things, and a floor says only 120
+  lines. Its place is still where it hangs.
+
+### Not found
+
+- **What stopped the server's game leaving 2-1.** Nothing in its log after our own
+  PRE_LOAD_SCREEN step. The three worlds agreed until then, player 2 had died on that
+  floor on all three, and both players' games went through the same load. Room XWKS's
+  server stopped in a load too (dev100). The server box's `crash_frame.txt` and
+  `crash_notes.txt` from that session would say which phase, if they are still there
+  (`.prev.txt` after one relaunch).
+
+### Not covered yet
+
+- What a capture of the hosted mod's Lua state costs (as dev105): 33 to 99 ms every
+  two seconds.
+- A userdata object a mod changes in place (a `Vec2` it keeps and writes to).
+
+Rollback revision **11**: XPUI's FAIL verdicts (revision 10) no longer count, so the
+drills run again.
+
+## 2.0.0-dev105
+
+From room ZMAQ: 1-1 to 2-3 with the simulation server, on dev104. The relay is still
+**1.0.18**. Both players' drills 1 to 12 came back identical. From 2-1 on, both players
+froze for about 0.7 s every two to three seconds, 40 times in the run:
+`holding for the simulation server: it is 181 frames behind`. The server's game ran
+world 2 at 24 to 43 frames a second. On 2-3, at 15:1800, the server disagreed with both
+players, with no drill come back different on that floor. dev104's new line said what
+differed: on the server spelunker 1 was dead at (8.96, 92.49); on both players it was
+alive with one health at (12.22, 94.35), riding something. The check at 15:1680 had
+agreed, and no drill ran between the two. Three checks later the server stepped out.
+Drill 13 then came back different on both players, 8 s after the server had gone.
+
+A capture of the hosted mod's Lua state took 34 to 65 ms on average on one player's
+game and 41 to 88 ms on the other's, a checkpoint every two seconds, growing with the
+mod's state (10,269 tables at 1-1, 13,622 at 2-3).
+
+### Fixed
+
+- **The crash trace slowed the server until the players had to wait for it.**
+  `mo_trace.on` wrote to the disk twice for every call of every hosted callback, some
+  hundreds of calls a frame. ZMAQ's logs measured it on one callback of the content
+  mod at the same moment: 2 us a call on the player with no `mo_trace.on`, 15 to 28 us
+  on the player with it, 30 to 60 us on the server with it. An empty `mo_trace.on` is
+  now the **light** trace:
+  - Modded Online's own callbacks are marked as before;
+  - a run of the hosted mod's callbacks is one mark, `IN+ mod <the first one>`: the
+    game ended in that callback, in a hosted callback after it, or in the engine
+    between them.
+
+  A line `full` in `mo_trace.on` marks every hosted call singly, as before. The log's
+  header says which is on, and the next session explains an `IN+` mark.
+
+### Added
+
+- **Every machine says what happens to each spelunker, on the frame it happens**:
+  `SPELUNKER p1 at 15:1723: health 1 -> 0 | at 8.96,92.49`, and the same for a layer
+  change, a mount, a held thing, and a spelunker gone or back. ZMAQ's three logs had
+  nothing about spelunker 1 between the check that agreed and the one that did not.
+  Lined up by `seq:offset`, the three logs now show the first frame the worlds part
+  and what it was. Measurement only; a rollback replay says nothing.
+
+### Not covered yet
+
+- **Why the server and the players parted on 2-3.** No drill had come back different
+  there, so dev104's rule (the server holds against players a failed drill touched)
+  did not apply, and the server stepped out as before. Either an identical drill
+  leaves something behind too, or the server's world went its own way. The spelunker
+  lines are there to tell which frame, and what.
+- **What a capture of the hosted mod's Lua state costs**: 35 to 90 ms every two
+  seconds, on both players' games. It walks all of the mod's state each time.
+- Why a drill's replay parts from the first play (as dev104).
+
+Rollback revision **10** (how a hosted callback is marked is part of the code a
+verdict covers): ZMAQ's verdicts (revision 9) no longer count, so the drills run again.
+
+## 2.0.0-dev104
+
+From room JOSE: 1-1 to 2-4 with the simulation server, on dev103. The relay is still
+**1.0.18**. The hosted mod's Lua state was kept: the first save kept 10259 tables,
+62613 fields and upvalues and 10874 upvalues of 9226 functions, with no coroutines. That
+first capture took 62 ms on one player's game and 135 ms on the other's, every table
+new. Both players' drills 1 to 13 came back identical. Drill 14 (2-4) came back
+different, the same on both games. Its replay parted from the first play 51 frames in,
+in the PARTICLES and AI/EXTRA_SPAWNS streams, after 76 rubble and 57 blood had gone.
+Both games went back to the world they had left, identical. The next three position
+checks agreed. Then, 480 frames after the drill, both players agreed with each other
+three checks in a row and disagreed with the server, and the server stepped out of the
+run. ZRWX (dev102) had gone the same way, 4 s after its drill 13.
+
+### Fixed
+
+- **After a drill that came back different, the server stepped out in favour of the
+  worlds the drill had touched.** Drills fire on the same frame of a level on every
+  player's game. So a drill that comes back different does so on all of them alike, and
+  whatever going home misses, they all keep alike. Their checks then go on agreeing with
+  each other, and the watch after such a drill counts only disagreements among players,
+  so it never fires. The simulation server drills nothing, so it was the one world the
+  drill had not touched. Yet two players agreeing against it was enough for it to step
+  out. Now:
+  - for the rest of that floor, a player's position checks carry a mark saying a drill
+    came back different there;
+  - the server needs two players without that mark to outvote it. Otherwise it holds,
+    says so, and sends the players a correction;
+  - a player with the mark resyncs the floor from the server's world on that
+    correction, whether or not corrections are on.
+
+  No mod is named anywhere.
+
+### Added
+
+- **The server says what differed when every player disagrees with it.** It logs its
+  own spelunkers (position, health, layer, mount), the first player's, which random
+  streams differ, and which players had a drill come back different on that floor, in
+  `desync_log.txt`. JOSE's step-out left three hashes and nothing else to go on.
+- **Each drill says what keeping the hosted mods' Lua state costs**: `(hosted mods' Lua
+  state since the last drill: N captures, X ms on average, Y ms at worst; T tables, C
+  changed at the last)`. JOSE's report gave only the first capture's cost. The players'
+  worst frame in each 10 s window was 150 to 250 ms while drills ran, and 30 to 45 ms
+  once they stopped.
+
+### Not covered yet
+
+- Why a drill's replay parts from the first play at all. Every one so far parted in the
+  PARTICLES or AI/EXTRA_SPAWNS stream: JOSE's 51 frames in, ZRWX's 2, AQMB's 34, XWKS's 8.
+- What going home after such a drill leaves behind. The world comparison found the
+  world it left identical, and yet 480 frames later the players' spelunkers were not
+  where the server's were. The server's new log line is the measure of it.
+
+Rollback revision **9**: JOSE's FAIL verdicts (revision 8) no longer count, so the
+drills run again.
+
+## 2.0.0-dev103
+
+From room ZRWX: 1-1 to 2-1 with the simulation server, on dev102. The entity hook watch
+held in the real game: 1735 entity metatables watched, the self-check passed, and a
+read of an entity's field cost 220 ns watched against 200 ns unwatched. Both players'
+drills came back identical 12 times, over stretches where up to 11 hooked entities
+came and went. Drill 13 (2-1) came back different, the same on both games. Its replay
+parted from the first play two frames in, in the particle stream. In the first play,
+in that stretch, player 2's ghost had taken a hired hand over and come back as a
+spelunker; the replay ended with no such spelunker. About four seconds later the
+server's position checks disagreed with both players three times, and the server
+stepped out of the run. The relay held and is still **1.0.18**.
+
+A load had put the engine back to the checkpoint, but not the content mod's own Lua
+state. The replay ran the mod from where the stretch had left it. Going home then
+left both drilling players' mod state as the replay had made it, unlike the server's.
+
+### Fixed
+
+- **A load left a hosted mod's own Lua state as the stretch had left it.** Every save
+  now keeps everything the mod can reach: its globals, its modules, and every function
+  of its own that anything holds (its callbacks, timers and entity hooks, and what the
+  engine holds of it). That reaches its counters, flags and tables through table
+  fields, metatables and its closures' upvalues. Every load puts it all back in place,
+  so the engine's closures still hold the same tables. No mod is named anywhere: what
+  is kept is whatever a hosted mod's own code can reach, and it stops at our state,
+  Lua's libraries, the engine's API and our own functions.
+- **A callback the mod registered inside a stretch ran from the replay's first frame,
+  and twice after it.** **One it cleared inside a stretch was missing from the replay
+  until then.** Overlunky keeps `set_callback`, the spawn and tile-code callbacks
+  outside the saved game, as it keeps timers and entity hooks. Each now reaches the
+  engine through a gate of ours. While a save may still be loaded, a clear only shuts
+  the gate. Every load opens the ones its save had open and shuts the rest, and the
+  ordered passes list the mod's callbacks again in the order they were registered. A
+  shut one no remaining save can want is cleared for good. Without rollback, a clear
+  is the engine's at once, as before.
+
+### Added
+
+- **The first save says how big the mod's state is**: `hosted mods' Lua state: the
+  first save kept N tables, M fields and upvalues, K upvalues of F of its functions; a
+  capture took X ms`. A capture copies only the tables that changed since the last.
+- **Each drill says what its loads put back**: `(hosted mods over its loads: Lua state
+  put back in N tables and M upvalues; K of their registrations shut, L opened again)`.
+- **`luastate=0`** in `mo_rollback.on` turns both off; the drills then behave as on
+  dev102.
+
+### Not covered yet
+
+- A coroutine's own stack, which Lua can't put back (the report counts coroutines).
+- A table changed in a stretch that grew past its size may afterwards be walked by
+  `pairs` in another order; a drill counts those.
+
+Rollback revision **8**: ZRWX's FAIL verdicts (revision 7) no longer count, so the
+drills run again.
+
+## 2.0.0-dev102
+
+From room AQMB: 1-1 to 1-4 with the simulation server, on dev101. Relay 1.0.18 ran on
+Python 3.14 with its new event loop and kept its log. Both players' drills came back
+identical 7 times. Drill 8 (1-4) came back different, the same on both games: three
+butterflies, a slime and two scorpions had moved. Its replay first parted 34 frames
+in, in random stream 5 (now named AI/EXTRA_SPAWNS on both machines). In that stretch
+21 entities went (19 rubble, a crate, bones) and 2 came, all but a pickup effect of
+types the content mod's spawn callbacks watch. The relay is still **1.0.18**.
+
+### Fixed
+
+- **A load left the entity hooks of every mod as they were.** Overlunky keeps the
+  hooks a script puts on one entity (`set_pre_kill`, `set_post_update_state_machine`,
+  any `set_pre_`/`set_post_` method, `set_pre_virtual`) by the entity's address,
+  outside the saved game. A load doesn't touch them, so:
+  - a replay that went back over an entity's spawn ran that entity's hooks twice;
+  - a replay that went back over its death ran it with none;
+  - a drill that went home kept the doubled ones.
+
+  Now every entity class in our Lua state is watched, whatever the mod. Each hook
+  reaches Overlunky as a proxy that runs the mod's function only while it's on.
+  Every save keeps which hooks are on, and every load turns on the ones that were on
+  then and turns off the rest. An entity destroyed since the save is hooked again,
+  with the mod's own function and closure. Overlunky's deprecated per-entity globals
+  go through the same ledger. No mod is named anywhere: it covers 2.5 and any other
+  hosted mod, and our own door hooks.
+- **A hook that cleared itself with a bare `clear_callback()` kept running in a
+  replay.** In a replay every hook runs inside our own callback, where the sandbox
+  refused bare clears. A watched hook's own clear now goes through. A clear made by
+  an engine callback the hook set off is still told apart.
+
+### Added
+
+- **Each drill says what its loads did to the entity hooks**: `(entity hooks over its
+  loads: N turned off, M turned back on, K hooked again)`.
+- **What watching costs**, once a run: `entity hooks: a read of an entity's field
+  costs X ns watched, Y ns unwatched`. Watching means one Lua call on every read of
+  an entity's field. `hooks=0` in `mo_rollback.on` turns it off, and the drills
+  behave as on dev101.
+- **The watch checks itself** on the first entity there is. If reading through it
+  doesn't match what the class reads, it takes itself off and says why.
+
+### Not covered yet
+
+- What a mod keeps in its own Lua tables across a load. A drill that still comes back
+  different on dev102 is the measure of it.
+- Hooks on an entity's rendering (`RenderInfo`). They only affect drawing.
+
+Rollback revision **7**: AQMB's FAIL verdicts (revision 6) no longer count, so the
+drills run again.
+
+## 2.0.0-dev101
+
+From room XWKS: 1-1 to 2-3 with the simulation server, on dev100. Both players' drills
+came back identical 15 times. Drill 16 (2-1) came back different, the same on both
+games: a tadpole and eight other entities had moved. Its replay first parted from the
+first play eight frames in, after the update, in random stream 5, and nothing else
+read had parted there. Both games went home to the world they had left. Then the
+server's game stopped while loading 2-3, and six seconds later neither player heard
+the relay any more. The run was lost. The relay is now **1.0.18**.
+
+### Fixed
+
+- **The relay went deaf when a game on its own machine died.** The relay runs on
+  the SERVER box, next to the server's game. On Windows, a send to a local port that
+  has just closed comes back to the sender as a ConnectionResetError on its next
+  receive. asyncio's default Windows event loop stopped receiving for good on that
+  error until a recent Python fixed it. So the relay kept sending, heard nothing,
+  and stalled both players, in a room built to go on without its server (test 6d).
+  On Windows the relay now runs on a selector loop, which reports the error and
+  goes on receiving. Test 6h ends the server's game the way a crash does.
+- **A room whose upkeep raised an error ended the relay**, and every room on it.
+  The error is now logged, and the relay carries on.
+- **A drill's trace line was in `desync_log.txt` twice.**
+
+### Added
+
+- **The relay keeps its own log**, `server/relay_log.txt` (2 MB, two older copies
+  kept). Each start says which Python it runs on and which event loop. The console
+  was the only record before.
+- **Every drill says which entities came and went in the stretch it played again.**
+  For a drill that came back different it lists them by type, and `*` marks the
+  types the content mod's spawn callbacks watch. See "Entity hooks across a load"
+  below.
+- **The world comparison gives each entity that differs a line of its own**, with
+  every field by name, in a fixed order. Drill 16 showed four fields of the tadpole
+  and nothing of the eight others, and the two players listed the fields in
+  different orders.
+
+### Changed
+
+- **A random stream with two names is called by both.** Overlunky names stream 5 both
+  AI and EXTRA_SPAWNS. Player 1's report said one and player 2's the other, by
+  whatever order the table listed them in. It is `AI/EXTRA_SPAWNS (5)` now.
+
+### Found: entity hooks across a load
+
+Overlunky keeps the hooks a script puts on one entity in maps keyed by the entity's
+address, outside the game's heap, and erases them when the entity is destroyed. A
+save and a load copy the heap (and each script's `user_data`), not those maps. So a
+replay over a stretch where a hooked entity spawned runs that entity with its hooks
+twice. The first play's are still there, and the spawn played again adds a second
+set. A drill that then goes home keeps them doubled, on that machine only. A replay
+over a stretch where a hooked entity died runs it without its hooks at all. 2.5 and
+its Custom Entities library hook what they spawn. That fits drills that come back
+different only now and then. It also fits the server disagreeing with both players
+once at 1-4, right after both had drilled there. PHASE2_3.md has the details. The new
+drill lines are there to check it before the hooks are put right.
+
+### Not found
+
+- **What stopped the server's game on the 2-3 load.** Its log ends right after the
+  floor was generated, with nothing in any log on that box. Test 11 now puts
+  `mo_trace.on` on the SERVER box too.
+
+Rollback revision **6**: XWKS's FAIL verdicts (revision 5) no longer count, so the
+drills run again.
+
+## 2.0.0-dev100
+
+From room REGR: 1-1 to 4-1 with the simulation server, on dev99, with no desync. Both
+players' drills came back identical 18 times, the same drills on both games. Drill 19
+(4-1, a floor of flowing lava) came back different, again the same on both games. Each
+game went back to the world it had left, compared it (identical), and stayed in step
+with the room: no resync was needed, no position check disagreed, and the run went
+on until it ended on 4-1. The relay is still **1.0.17**.
+
+### Added
+
+- **A drill that comes back different says where its replay first parted from the
+  first play.** A drill compares only the frame it comes back to, so it says what
+  differs there, not where that began. Drill 19's replay came back with the static-
+  and stream-lava sound sources moved, a lamp flame's flags changed, 10 entities
+  missing and 38 extra, and the PARTICLES, ENTITY_VARIATION, LIQUID and LEVEL_DECO
+  random streams apart. Through the stretch a drill is to play again, every frame is
+  now read after its update and after its GAMEFRAME pass: the random streams and the
+  camera, and after the update the liquids and the number of entities. The replay
+  reads the same points. The report says where each of those first parts, in order:
+  `the replay first parted from the first play at s:f, after its update (frame N of
+  the 119 replayed): ...`, then `then at s:f, ...`. A drill whose replay came back
+  identical says nothing more. This only measures: a drill costs a little more on a
+  floor with a lot of liquid.
+- **What's missing and extra after a drill is named by type,** and entity types in
+  the report have their names: `missing: 912 LIQUID_LAVA x8, ...`, `uid 4358 type 869
+  LOGICAL_STATICLAVA_SOUND_SOURCE x: ...`.
+
+### Not found
+
+- **What makes a replay on a floor of flowing lava come out otherwise.** The streams
+  that parted aren't drawn from by the spelunkers or the monsters, and nothing that
+  the position checks look at differed. The next drill that comes back different
+  says where it began.
+
+Rollback revision **5**: REGR's FAIL verdicts (revision 4) no longer count, so the
+drills run again and earn a verdict again.
+
+## 2.0.0-dev99
+
+From room OAJZ: 1-1 to 4-3 with the simulation server. Player 2's drills came back
+identical 22 times, then drill 23 came back to another world, and from there player 2
+was on a world of its own until the run ended. Player 1 made no drill at all. The relay
+is still **1.0.17**.
+
+### Fixed
+
+- **A drill that came back different left its machine on another world.** On player
+  2, drill 23 (3-1, the first drill with a layer-door travel inside the stretch it
+  played again) came back with 23 entities different, 17 missing and 6 extra. The game
+  went on from that replayed world: from the next position checks on, player 2's
+  spelunker had one heart less there than on player 1's machine, floor after floor.
+  A drill now keeps the world it leaves in a save of its own (the fourth slot; the
+  checkpoints keep the other three), with all of our state, and goes back to it once
+  it has compared, whatever it found. After a drill that came back different, the
+  world is compared again once back: if it still differs, the floor is resynced; if
+  not, the next three position checks are watched, and one that disagrees resyncs
+  the floor.
+- **The resync asked for after that drill was never sent.** It was asked for from
+  inside the replay, and nothing goes out to the network while one runs. It's asked
+  for after the replay now. Every resync request, refused or sent, and the world
+  host's answer, is in the log.
+- **Player 1 refused every drill.** Its replay cost came from the revision-2 verdict
+  on that machine (59.4 ms a frame, measured with dev97's one-frame drills), so each
+  drill was over the 1200 ms budget. A verdict's figure now counts only for these mods
+  on this rollback revision. A drill that isn't made is in `mo_rollback_report.txt`
+  (the first three, then every tenth).
+
+### Changed
+
+- **A hosted mod's timers are ours, not the engine's.** Overlunky keeps a script's
+  timers outside the saved game: `set_timeout`/`set_interval` count the level's
+  frames, `set_global_interval`/`set_global_timeout` the frame counter, which a load
+  takes back. So a replay never saw a timeout fire that had fired after its
+  checkpoint, saw one set inside the stretch fire twice, and had the engine fire level
+  timers inside `update_state()`, ahead of the replayed frame's own passes. The
+  global ones stood still through a replay, and as long again after it. 2.5 sets 5
+  to 409 timeouts a floor. Every one is now kept in Lua (level timers only in a room;
+  alone they stay the engine's), run in the order the mod set them by one engine
+  timer of each kind, so in the same place in the frame as before. A rollback keeps
+  them and puts them back, and runs a replayed frame's timers at that frame's turn.
+- **Our per-frame polls run inside the GAMEFRAME pass,** before the hosted mod's
+  GAMEFRAME callbacks (2.5's ON.FRAME hooks are among them), in the same place in the
+  first play and in a replay. The engine used to run them wherever its hash map put
+  them, and a replay ran them after the mod's. One of them carries out layer-door
+  travel.
+
+### Not found
+
+- **Exactly what made drill 23 come back different.** It was the first drill with a
+  layer-door travel inside its stretch, and both changes above were in play there.
+  The next session's drills say whether anything else is.
+- The server stopped when the laptop running it went to sleep.
+
+Rollback revision **4**: no verdict measured before counts, player 2's FAIL from OAJZ
+and player 1's revision-2 PASS included. The drills earn one again.
+
+## 2.0.0-dev98
+
+From room NQQR, the first session with rollback on: on the player whose report came
+back, all nine drills returned to the world they left, and six earned a PASS in the
+room. The relay is still **1.0.17**.
+
+### Fixed
+
+- **Every drill replayed a single frame.** Drills fired one frame after a checkpoint
+  (601, 1201, ...), so each went back one frame. That's a load and little else. They
+  now fire on the frame before the next checkpoint, and each plays about 2 seconds
+  (119 frames) again.
+- **The earned verdict said a replayed frame costs 59.4 ms.** The drill's own
+  comparison of the whole world was timed as part of the replay, and with one frame
+  per replay it was nearly all of it. That figure is the estimate a correction is held
+  to until this game has replayed one of its own, so any correction longer than
+  about 20 frames would have been refused as over budget. A replayed frame is now
+  timed without the load and without the drill's comparison.
+- The self-test's "not run again" line is said only in a singleplayer game, and per
+  rollback revision.
+
+### Added
+
+- **Crash breadcrumbs for rollback** (with `mo_trace.on`): `crash_frame.txt` marks
+  every save, load and replay (`IN rollback:load`), and `crash_notes.txt` gets a line
+  for every load and for how its replay ended.
+
+### Not found
+
+- **Player 1's game closed loading 1-5 from transition 4.** `crash_frame.txt`: `OUT
+  load:PRE_LAYER_DESTRUCTION 0`. Our callback for the transition's teardown had
+  returned, no content mod callback was running, and the engine died tearing the
+  layer down. Nine drills had loaded on that run, the last on 1-4. Nothing ties them
+  to it, and nothing rules them out: next time, `crash_notes.txt` will show whether a
+  load came near.
+- The other player waited about a minute before the relay dropped the crashed one.
+  That's the loading grace: a game that has said it's loading a screen gets 60 s,
+  because a slow floor and a crash look the same from outside.
+
+Rollback revision **3**: the PASS NQQR earned with one-frame drills doesn't count.
+The drills earn it again.
+
+## 2.0.0-dev97
+
+From room XXDE: 1-1 to 3-2, ten floors, with every floor's fingerprint the same on
+all three machines, and no desyncs, corrections, errors or holds for the server. The
+relay is still **1.0.17**.
+
+### Changed
+
+- **Drills no longer wait for the solo self-test; they earn the verdict.** It's the
+  third session in a row where neither player had a verdict, so `drill=10` did
+  nothing, and nor did anything else of rollback. Drills compare the whole world in
+  the room itself, which is the check the self-test makes, so they stand in for it:
+  - Six identical drills, and none different, write a PASS for these mods on this
+    rollback revision, and corrections switch on ("Rollback: 6 drills came back
+    identical -- corrections are on"). Never over a verdict that was measured.
+  - One drill that comes back different writes a FAIL over anything, stops the
+    drills, and resyncs the floor, since that machine's world is no longer the
+    others'.
+  - No drills against a FAIL for these mods on this revision.
+  - Drills keep their own checkpoints now, with or without corrections.
+  - At the first level: `Rollback drills on, every 10 s: corrections start after 6
+    identical ones`.
+- **Test 10 (the solo self-test) is optional.** Test 11 no longer needs it.
+- Rollback revision **2**: a verdict from revision 1 doesn't count.
+
+## 2.0.0-dev96
+
+From room CAVX. 1-1 to 1-4 with the simulation server, no crash and no desync: every
+floor's fingerprint was the same on all three machines. But neither player had a
+self-test verdict for this build, so the drills asked for (`drill=10`) never ran.
+That's the second session in a row with rollback asked for and off. The relay is
+still **1.0.17**.
+
+### Changed
+
+- **A verdict no longer dies with every build.** It holds for the *rollback revision*
+  it was measured on (`Rollback.REVISION`, `rollback=` in the verdict file), not for
+  the Modded Online version. The revision names the code a verdict vouches for:
+  `rollback.lua`, the host the hosted mods run in, the world capture, and what of the
+  gate and of eventSync a load puts back or a replay runs. `tests/test_rollback.py`
+  keeps a hash of that code, so it can't change without the number. A verdict from
+  before revisions doesn't count: run 10b once more.
+- **A room says on screen whether rollback is on**, at the first level of every run:
+  `Rollback on: corrections, a drill every 10 s`, or `Rollback off:` and why. Before,
+  only `mo_rollback_report.txt` said so.
+- **Drills check the whole world.** Each one compares the world it left with the world
+  the replay comes back to, entity by entity, as the self-test does, and says so in
+  `mo_rollback_report.txt` (`drill N at s:f: ... IDENTICAL`). The other machines'
+  checksums see only the spelunkers.
+
+### Fixed
+
+- **A rollback across a sweep frame kept what the first play had destroyed.** The
+  leaked-entity sweep remembers which frame it last ran on, and since when each
+  parked entity has been out there. A load put the entities back but not that memory,
+  so a replay crossing a sweep frame skipped the sweep. That machine's world kept
+  entities everyone else's had destroyed. The solo self-test couldn't see it: the
+  sweep only runs in a room's run. That memory is now part of what a rollback keeps.
+  It only matters once more than 1000 entities are parked (the Dwelling lair boss).
+- **A rollback no longer leaves references to lights it took away.** The back-layer
+  lights are engine objects owned by the level. A load puts the level back to before
+  any made since, and refreshing one of those writes into memory that isn't a light
+  any more: a native crash, with a player in the back layer during a rollback. A load
+  now drops every reference, and the lights are made afresh.
+
+## 2.0.0-dev95
+
+From room XYSS, the first session on dev94. The relay is still **1.0.17**.
+
+### Fixed
+
+- **A player who left held everyone else on the transition.** Player 2's game
+  closed by itself as they went through the exit of 1-1 in the second run. The relay
+  dropped them, player 1 and the server went on, and then both stood on the
+  transition "waiting for the other players before leaving": for a ready from player
+  2, who could never send one. The transition barrier counted the run's whole roster,
+  and a player who leaves stays in it (marked gone). It now skips anyone who has left,
+  as the restart vote already did. Before, only its 20 s give-up let anyone out.
+  Player 1's game also ended without a clean close about 10 s into that wait.
+
+### Not found
+
+- **Why player 2's game closed.** Nothing in any of the three logs points at it. There
+  was no Lua error and no breadcrumb, and player 1 and the server simulated the same
+  frames without trouble, so it happened in something only player 2's game did:
+  drawing, the camera, sound. Rollback wasn't involved. Neither player had a self-test
+  verdict for dev94, so corrections and drills were off (`the self-test has not been
+  run`). With `mo_trace.on`, `crash_frame.txt` names the callback that was running
+  when a game dies (TESTING.md test 11).
+
+## 2.0.0-dev94
+
+Both player machines passed the self-test on dev93 with Spelunky 2.5: 6 trips of 6
+identical. The relay is still **1.0.17**. A verdict counts only for the build it was
+measured on, so run test 10b again on both player machines first. It's three levels
+of a singleplayer game.
+
+### Added
+
+- **Drills** (`drill=N` in `mo_rollback.on`, TESTING.md 11a): in a room, a player's
+  game goes back to its latest checkpoint every N seconds of a level and plays
+  forward again with the same inputs. Its world has to come out as it was, and the
+  other machines' checksums say whether it did. The solo self-test can't show this,
+  because alone the lockstep gate (whose state a load puts back too) isn't engaged.
+  And a session may have no desync for a correction to fix. Off unless set. Needs the
+  verdict.
+
+### Fixed
+
+- The dev93 note blamed the FX draws on 2.5's rocket nozzle effects. The second run
+  named a different 2.5 callback in the same place: the label is just whichever of
+  its callbacks the engine reached last before its own code drew. The draw itself is
+  the engine's, outside the update, as dev93 said.
+
+## 2.0.0-dev93
+
+The relay is still **1.0.17**. Run test 10b again on both player machines: a verdict
+counts only for the build it was measured on.
+
+### Changed
+
+- **A difference in the FX random stream alone no longer fails a self-test trip.**
+  dev92's probe found where it comes from. On machine 2's 1-3, FX was drawn on 14
+  frames of 120 after every one of the frame's callbacks, by the engine's own code,
+  outside the update a replay redoes, while 2.5's rocket nozzle effects ran. Every
+  other draw, from every stream, was inside the update, which a replay redoes. A draw
+  that follows each machine's own game loop already differs between machines in plain
+  lockstep, and the replayed world (every entity, the level, 2.5's run state) came out
+  identical while FX was out of step. The report still says when FX differs. Every
+  other stream still fails a trip if it differs.
+
+## 2.0.0-dev92
+
+A diagnostic for the self-test. The relay is still **1.0.17**. Run test 10b again on
+both player machines; a verdict counts only for the build it was measured on.
+
+### Added
+
+- **The self-test reports who draws from the game's random streams.** With dev91 the
+  replays reached the same world, entities and level alike, on 4 trips of 6. On the
+  other 2, two of the game's random streams ended up elsewhere: FX, and on one trip
+  EXTRA_SPAWNS too. Something draws from them outside what a replay redoes. While a
+  trip records, the self-test now reads the ten streams at fixed points of every
+  frame: our gate's PRE_UPDATE, our POST_UPDATE, after all of GAMEFRAME, our FRAME,
+  GUIFRAME and input callbacks, and before and after every one of a hosted mod's
+  callbacks, by name. The report lists every stretch between two readings where a
+  stream moved, and on how many frames. A draw between our gate and the end of
+  GAMEFRAME is the update's, and a replay redoes it. One anywhere else (drawing the
+  screen, reading input, a mod's GUIFRAME) is not redone.
+
+## 2.0.0-dev91
+
+Fixes from the first rollback self-tests (TESTING.md test 10, with Spelunky 2.5). The
+relay is still **1.0.17**. A verdict counts only for the build it was measured on, so
+run test 10 again on every player machine.
+
+### Fixed
+
+- **A replay skipped two kinds of callbacks every frame.** One machine passed and the
+  other failed: same entities, same level, but the game's random generator ended up
+  somewhere else. The report showed why: per `update_state()`, POST_UPDATE 0.00 and
+  GAMEFRAME 0.01.
+  - **POST_UPDATE:** the replay runs from inside our own POST_UPDATE pass, so the
+    engine's POST_UPDATE inside it found that pass busy and ran none of the ordered
+    callbacks: ours, and 2.5's.
+  - **GAMEFRAME:** the engine runs it only when its frame count has moved on. Inside
+    one rendered frame that happens once, so the first replayed frame had a
+    GAMEFRAME and no other did. A hosted mod's clock moves on at GAMEFRAME, so 2.5
+    read one frame number for the whole replay. Whatever it, or we, do there (2.5's
+    own draws from the game's random generator, our layer-door travel) wasn't done
+    again.
+  - Now the replay runs both itself, once per replayed frame, in the order a room
+    runs them, and the engine's own firings of them are let go. It starts with the
+    GAMEFRAME of the frame the checkpoint was kept on, which was still to come when
+    it was kept.
+- **A replay ran the whole POST_UPDATE pass a second time in that frame.** The
+  replay's own PRE_UPDATEs ended the pass it ran inside. When the engine then reached
+  the rest of that pass's callbacks, it started a new one, running the mod's callbacks
+  and ours again.
+- **The report names the random-number streams that differ** (`PRNG_CLASS`), instead
+  of only saying "prng DIFFERS".
+
+## 2.0.0-dev90
+
+Phases 2 and 3 of the simulation server, a first cut (`PHASE2_3.md`). The server is
+now **1.0.17**, and every game needs dev90. None of it runs unless `mo_rollback.on`
+is in the pack folder, and none of it is used in a room until a solo self-test has
+passed on that machine, with those mods, on this build (TESTING.md tests 10 to 12).
+
+### Added
+
+- **Rollback** (`src/rollback.lua`). A game can go back to a lockstep frame it kept
+  and play forward again with `update_state()`, many frames inside one rendered
+  frame. What it keeps is the engine's own save state of the level, plus what that
+  doesn't hold: the gate's frame and what it did to departed players' spelunkers,
+  the layer doors' per-frame state, and each hosted mod's determinism clock. While
+  it replays, nothing is recorded, sent or waited for.
+- **The self-test** (solo). On each of the first three levels, two seconds are
+  played, then gone back over and played again with the same inputs, and the two
+  worlds compared: entities, the level, the hosted mods' run state. It reports what
+  differs, what a save, a load and a replayed frame cost, and how many update
+  callbacks `update_state()` fires, and writes `mo_rollback_verdict.txt`. A trip
+  cut short (the player leaves the level, or dies) isn't counted. Once it has
+  passed, it isn't run again.
+- **Phase 2: corrections from the server.** The server judges every player's
+  position checksum against its own, as in dev88. Now a player whose spelunkers
+  moved differently is sent the server's exact values for that frame (`fix`). With
+  rollback on, the player goes back to its checkpoint of that frame, takes them,
+  and plays forward to where it was: one short freeze where the floor used to be
+  resynced.
+  - Some things a field write can't put right: a spelunker dead on one side, on
+    another layer, or riding or holding something else. Those resync the floor
+    instead, and so do a correction that can't be made and a fourth on one floor.
+  - Without rollback, the player only logs what differed.
+  - A server that differs from every player still steps out, as before.
+- **Phase 3: prediction** (`predict=N` in `mo_rollback.on`, up to 6 frames). A
+  player missing the other's input for the next frame plays on with a guess (their
+  last input) instead of waiting. When the real input differs, the game goes back
+  and puts it right.
+  - Guesses are made only on levels, never under a mod's own menu, and never on
+    the server.
+  - A checksum of a frame played on a guess is held until the guess is confirmed.
+  - A level that ends on a guess is gone back over and finished in plain lockstep.
+
+### Relay (1.0.17)
+
+- The server's `fix` is held back, like its checksums, while it is out of the run
+  in progress.
+
+Not yet tried in game.
+
+## 2.0.0-dev89
+
+Fixes from room MQWI, the second test with two players and a simulation server. The
+server is now **1.0.16**, and every game needs dev89.
+
+### Fixed
+
+- **After a restart the server built a different 1-2 and stepped out ("the server
+  left").** The party wiped at 2-1 and Quick-Restarted from the death screen. The
+  server's party died on the same frame, but its game then went on from its death
+  screen to the camp, as a server between runs always did, so it came into the next
+  run from the camp while the players came in from the death screen. 1-1 matched.
+  1-2 did not: same seed, same inputs, but the players' games spawned a vault and
+  the server's didn't (`quest_flags` 0x14 against 0x10), because what Spelunky 2.5
+  does with a floor also depends on where the game has been. The server saw every
+  player's floor disagree with its own and stepped out, as it should.
+  - The server now **stays on its death screen** after a wipe, until the lobby host
+    goes to the camp, and then follows them.
+  - **A run start names the players' screen** (`run_start.from`: `camp`, `death`
+    or a floor, `level`), and **the server says where it is** (`at`, every second
+    and on every change).
+  - **The relay starts the run with the server only from the same screen.** It
+    waits up to 5 s for a server on its way there (still finishing the run that
+    ended, or following the host to the camp), and the players see "Waiting a
+    moment for the server to get here...". A server that can't get there sits that
+    run out: the players play it in plain lockstep and are told, the server waits in
+    the camp, and the next run started from the camp brings it back.
+  - The server checks the screen again itself before it warps, and steps out of a
+    run that started from somewhere else instead of building another world.
+- **The server ran about a second behind after a restart.** It was the extra camp
+  load above.
+- **The server no longer ends a run before its own party has died.** It simulates
+  only from the players' inputs, so it can be a moment behind them, and it was told
+  the run was over (`run_over`) the instant the last player's game ended it. Then it
+  never reached the death screen a Quick Restart starts from. The relay now gives
+  it 4 s to finish the run in its own world, and its own game ending the run settles
+  it sooner.
+- **Nothing from the server's world reaches a run it is not in.** While it is out
+  of the run in progress (sat out, stepped out, or still finishing the last one), the
+  relay holds back its floor seeds, floor fingerprints, warps and beacons. Its lobby
+  messages, such as asking for the room host's save, still go through. Floor seeds
+  now also carry the run they belong to, so a seed from the last run that arrives
+  after the next run has started is not used for this run's floor of the same
+  number.
+- **A server a screen behind no longer stands a departed player still too early.**
+  From the moment their `player_left` arrived it treated their spelunker as gone,
+  even on a screen they had played in full, and its world parted from the players'.
+  It now does so only past their last frame, and asks the relay for any of their
+  frames it is missing. The relay keeps the inputs of a player who has left the room
+  until the next run starts.
+
+Not yet tried in game.
+
+## 2.0.0-dev88
+
+Fixes from room EVVR, the first test with two players and a simulation server. The
+server is now **1.0.15**, and every game needs dev88.
+
+### Fixed
+
+- **The simulation server got stuck on 1-3 and never came back.** Its game ran at
+  55-58 fps with Spelunky 2.5 against the players' 60. Nothing waits on it, so it
+  fell further behind on every floor. Once the players were two screens ahead,
+  their packets deleted the input history of the screen it was still simulating
+  (`perSlot[theirSeq - 2] = nil`). It waited on those frames for good, still the
+  run's world host, so nothing checked the players' floors for the rest of the run.
+  No input is pruned that way any more: screens behind our own go when a new one
+  engages.
+- **The players now wait for the server.** It says where its simulation is (a
+  beacon every 6 frames). The door between floors waits for it, and the players
+  hold if it falls more than 3 s behind, until it is back within 2.5 s and never
+  longer than 8 s. A server that has gone quiet or stopped moving is never waited
+  for. The waiting panel says WAITING FOR THE SERVER.
+- **A frame the server never got is no longer lost for good.** The relay keeps
+  every input it relays for the run's last six screens, and a stalled server asks
+  for what it is missing (`fill`).
+- **The server steps out of a run instead of misleading it.** It steps out when
+  every player's floor, positions or hosted-mod state agree and its own don't, when
+  its party dies alone, or when it is stuck for 20 s. It sends `resign`, the relay
+  hands the world host to a player and tells everyone (`sim_out`), and the server
+  keeps its room and comes back for the next fresh run. EVVR's second run is the
+  case: 2.5 held 32 level hooks on the server against 48 on both players' games,
+  the server's 1-2 came out differently, and as world host it told the players
+  their floor was wrong. Then its party died in its own world and it left its own
+  room.
+- **Players no longer judge the server's positions.** With three machines, each
+  compared against whichever checksum landed first.
+- **The server no longer connects from the title screen**, where it left its own
+  room twice on the way to the menu, **and never asks for a restart** (four
+  `not_host` refusals in EVVR's log).
+
+Not yet tried in game.
+
+## 2.0.0-dev87
+
+**Prototype: a simulation server** (phase 1). See `SERVER_MODE.md`. The server is
+now **1.0.14**, and every player needs dev87.
+
+### Added
+
+- **Server mode.** `mo_server.on` in the pack folder turns a game into a
+  simulation server: unattended, no player of its own. It creates a room on the
+  server in config.json (optionally with the four-letter code on the flag's first
+  line), writes the code to `mo_server_room.txt`, waits in the camp, and is the run
+  host of every run. Floor seeds, the floor fingerprints everyone is checked
+  against, the money tally and a returning player's fold-in all come from a game
+  nobody is playing. It runs lockstep as an observer: it sends no input, so nobody
+  waits on it.
+- **Server 1.0.14: rooms with a simulation server.** It holds slot 5, outside the
+  players. It is not in the lobby list, the ready check or the roster, and the
+  lobby's host is still the lowest player. `run_start` names the run host
+  (`host`). When the last player leaves, the room stays open and the simulation
+  server is told the run is over (`run_over`). If the simulation server goes, the
+  room carries on as an ordinary private room in plain lockstep.
+
+- **The snapshot experiment** (`mo_snapshot.on`, see `SNAPSHOT_EXPERIMENT.md`).
+  Solo, it saves the game state, records your inputs for a few seconds, loads,
+  replays them, and reports whether the load restored everything and the replay
+  reached the same world, with the hosted mod's state reported apart. In a
+  networked run, every machine dumps a snapshot at the same lockstep frames, and
+  `tools/snapshot_diff.py --pairs` compares them and says how big they are. It
+  measures what phases 2 and 3 of the server plan rest on. Inert without the flag.
+
+Not yet tried in game.
+
 ## 2.0.0-dev86
 
 A player who comes back mid-run is brought in at the next floor again while 2.5 runs.

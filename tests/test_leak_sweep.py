@@ -211,3 +211,78 @@ def test_the_census_resets_with_the_floor():
     assert "SWEEP.censusLogged = false" in EVENT_SYNC
     at = EVENT_SYNC.index("sweptTotal = 0\n        SWEEP.censusLogged = false")
     assert "parkedSince = {}" in EVENT_SYNC[at - 200:at]
+
+
+# ------------------------------------------------- across a rollback (dev96)
+#
+# A load puts the engine back -- the entities the sweep destroyed are there again --
+# but not the sweep's own memory of which frame it last ran on, and since when each
+# entity has been parked. A replay crossing a sweep frame then found `now ==
+# lastSweptFrame`, skipped it, and kept what the first play had destroyed: a world the
+# other machines no longer have. eventSync's rollbackState keeps it now.
+
+
+def _late_functions() -> str:
+    out = []
+    for start in ("function module.lateRollbackState()", "function module.setLateRollbackState(s)"):
+        i = EVENT_SYNC.index(start)
+        out.append(EVENT_SYNC[i:EVENT_SYNC.index(NL + "end" + NL, i) + len(NL + "end" + NL)])
+    return "".join(out)
+
+
+def rollback_runtime():
+    rt = lupa.LuaRuntime(unpack_returned_tuples=True)
+    rt.execute(SWEEP_ENV)
+    rt.execute("do local entNameById = nil\n"
+               "local function entName(id) for k, v in pairs(ENT_TYPE) do if v == id then return k end end"
+               " return 'ID_' .. tostring(id) end\n"
+               + _type_counts() + "DesyncLog.typeCounts = module.typeCounts end")
+    rt.execute(_sweep_block() + _late_functions()
+               + "\nT = { poll = pollSweepParked, SWEEP = SWEEP, masks = SWEEP_MASKS }\n")
+    # the engine's save state: every entity as it is
+    rt.execute("""
+        function saveEngine()
+            local copy = {}
+            for uid, e in pairs(entities) do copy[uid] = { x = e.x, kind = e.kind, destroyed = e.destroyed } end
+            return copy
+        end
+        function loadEngine(copy) entities = copy end
+    """)
+    return rt
+
+
+def test_a_replay_across_a_sweep_frame_sweeps_it_again():
+    rt = rollback_runtime()
+    limit = int(rt.eval("T.SWEEP.LIMIT"))
+    park(rt, 1, limit + 10)
+    frames(rt, 150, 300)
+    rt.execute("engineAt300 = saveEngine(); luaAt300 = module.lateRollbackState()")
+    frames(rt, 450)
+    first = destroyed(rt)
+    assert first == list(range(1, limit + 11)), "the first play's sweep"
+    # back to 300 -- the engine, and the sweep's own state with it -- and 450 again
+    rt.execute("destroyedOrder = {}; loadEngine(engineAt300); module.setLateRollbackState(luaAt300)")
+    frames(rt, 450)
+    assert destroyed(rt) == first, "the replay kept what the first play had destroyed"
+
+
+def test_the_checkpoints_copy_is_its_own():
+    rt = rollback_runtime()
+    park(rt, 1, 5)
+    frames(rt, 150)
+    rt.execute("kept = module.lateRollbackState()")
+    frames(rt, 300)
+    park(rt, 50, 3)
+    frames(rt, 450)
+    assert rt.eval("kept.last") == 150, "a later sweep changed the checkpoint's record"
+    assert rt.eval("kept.since[50]") is None
+
+
+def test_a_load_drops_every_back_layer_light():
+    """Engine objects the load may have taken away: never touched again."""
+    rt = rollback_runtime()
+    rt.execute("playerLights = { [1] = 'a light made after the checkpoint' }")
+    rt.execute("module.setLateRollbackState(nil)")
+    assert rt.eval("next(playerLights)") is None
+    rt.execute("playerLights = { [2] = 'another' }; module.setLateRollbackState(module.lateRollbackState())")
+    assert rt.eval("next(playerLights)") is None

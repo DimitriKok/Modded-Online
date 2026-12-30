@@ -328,17 +328,15 @@ PRE_UPDATE_ENV = """
 SCREEN = { CAMP = 11, LEVEL = 12, TRANSITION = 13, DEATH = 14 }
 FADE = { NONE = 0, OUT = 1, LOAD = 2, IN = 3 }
 ENGINE_PAUSE_MASK = 1 | 2 | 8 | 16 | 32
-MENU_OFF_FRAMES = 8
 active = true
+module = { modPause = function(stands) modUiPauseWas = stands end }
 Network = { isInRun = function() return true end }
 EventSync = nil
 DesyncLog = nil
 function SafeCall(_, f, ...) return f(...) end
 function menuSyncTick() end
-function menuSyncStop() end
 modUiPauseWas = false
 menuSyncOn = false
-menuOffFrames = 0
 awaitLoadBoundary = true -- returns right after the held decision
 engaged = false
 localHeld = nil
@@ -394,7 +392,7 @@ OBSERVED = """
 function observedFrame(isHeld)
     held = isHeld
     fire(ON.PRE_UPDATE)
-    if not isHeld then fire(ON.POST_UPDATE) end
+    if not isHeld then fire(ON.POST_UPDATE); fire(ON.FRAME) end -- (that one goes by the floor's time)
     fire(ON.GAMEFRAME) -- held or not: the frame counter moved
     fire(ON.GUIFRAME)
 end
@@ -417,10 +415,9 @@ def test_the_mods_gameframe_callbacks_count_only_frames_the_world_moved():
     assert int(rt.eval("ticks")) == 4, "a GAMEFRAME callback ran on frames the gate held"
 
 
-def test_an_on_frame_callback_moved_to_gameframe_counts_the_same():
-    """ON.FRAME has always been moved to GAMEFRAME; natively it fires only when
-    time_level changes, which a held frame never does. Moved, it must not gain the
-    held frames GAMEFRAME has."""
+def test_an_on_frame_callback_counts_the_same():
+    """The game runs ON.FRAME only when time_level changes, which a held frame never does.
+    (Until dev137 it was moved to GAMEFRAME, and had to be kept from the held ones.)"""
     rt, _ = runtime()
     rt.execute(OBSERVED)
     rt.execute("""

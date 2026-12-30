@@ -36,7 +36,7 @@ NL = chr(10)
 def pong_branch() -> str:
     """The shipped pong-handling branch, verbatim, as a callable."""
     start = NET_CORE.index('elseif msgType == "pong" then')
-    end = NET_CORE.index('elseif msgType == "error" then', start)
+    end = NET_CORE.index('elseif msgType == "ended" then', start)
     body = NET_CORE[start:end]
     body = body.replace('elseif msgType == "pong" then', "function onPong(msg)", 1)
     return body + NL + "end" + NL
@@ -119,3 +119,30 @@ def test_sampling_recovers_on_the_next_clean_window():
     rt.eval("onPong")({"at": 2000})
     assert int(rt.eval("module.pingMs")) == 40
     assert not rt.eval("module.pingStale")
+
+
+def test_only_one_good_pong_is_counted_per_heartbeat():
+    rt = lua()
+    start = NET_CORE.index("    if now - lastPingMs >= HEARTBEAT_MS then")
+    stop = NET_CORE.index("    -- A screen change", start)
+    rt.execute("""
+        HEARTBEAT_MS, lastPingMs = 500, 0
+        function module.isActive() return true end
+        function replyPort() return 0 end
+        function modsClock() return 77 end -- (how far the hosted mods' count of frames is, dev139)
+        function sendToServer(m) packet = m end
+        function heartbeat(now)
+    """ + NET_CORE[start:stop] + "\nend")
+    rt.execute("""
+        clock = 561
+        onPong({at=501})
+        heartbeat(1000)
+        assert(packet.sample == 501 and packet.ping == 60 and packet.clk == 77)
+        heartbeat(1500)
+        assert(packet.sample == nil and packet.ping == 60)
+        clock = 1520
+        onPong({at=1500})
+        pingStalled = true
+        heartbeat(2000)
+        assert(packet.sample == nil)
+    """)

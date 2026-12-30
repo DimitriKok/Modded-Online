@@ -6,7 +6,8 @@
 --- sounds and level files. Supplying those back is what this module is for. There
 --- is no assets-only mode in `playlunky.ini`; a pack is loaded whole or not at all.
 ---
---- **The assets go in THIS pack, and that is not a choice.**
+--- **The assets go in THIS pack, and that is not a choice.** (Of what a mod opens by itself only pictures are left of that since
+--- dev135. See modHost.lua, "the mod's own files".)
 ---
 --- Overlunky resolves a relative asset path against the pack root of the script
 --- that asks -- `list_dir` is "relative to the script root", `create_sound` is
@@ -24,7 +25,8 @@
 ---
 --- `clearAssets` therefore removes ALL of it, unconditionally, and `apply` calls it
 --- before every build. Nothing is kept because it looks current; there is one path
---- in and one path out.
+--- in and one path out. What a player has reached in a mod is not among it: that is
+--- the player's, and src/saveShare.lua puts it aside under the mod's name.
 ---
 --- Hard links rather than junctions. A junction is a reparse point, and a directory
 --- walk that skips those -- as file-system code often does, to avoid loops -- never
@@ -45,22 +47,23 @@ local DB_DIR = PACKS_DIR .. "/.db/Mods"
 
 --- (see the note at the top of this file for why the assets live here)
 
---- Hard-linked in. A mod with none of these is script-only, which is
---- what lets several be hosted at once (see `module.plan`).
+--- Hard-linked in as whole folders. Only one mod can have them, so one with none of these
+--- is what lets several be hosted at once (see `module.plan`). Pictures that a mod keeps
+--- anywhere else come one by one, see "pictures from anywhere" below.
 local LINK_DIRS = { "Data", "res", "soundbank" }
 
 --- Copied, because a hard link needs a file and Playlunky reads these per pack.
 ---
 --- `savegame.sav` and `save.dat` are NOT here. They are the mod's PROGRESSION, and
 --- this list is copied on every apply -- which would throw away everything played
---- under Modded Online each time the same mod was re-armed. src/saveShare.lua seeds
---- them instead, once, only when we do not already have a copy. They are still
---- listed for teardown below, so switching mods does start the new one clean.
+--- under Modded Online each time the same mod was re-armed. src/saveShare.lua has
+--- them. Nor does the teardown below touch them. Until dev132 it did, at every change of the ticks and for a mod
+--- without files of its own at every start, and what was reached under Modded Online was gone.
 ---
---- Seeding still matters for the reason it always did: hdmod reads its shortcut
---- unlocks straight out of the savegame and ships a fresh one, and without it the
---- game handed hdmod the player's real save and the HD campaign opened with
---- everything already unlocked.
+--- The mod's `savegame.sav` still has to be in this folder, for the reason it always
+--- did: hdmod reads its shortcut unlocks straight out of the savegame and ships a
+--- fresh one, and without it the game handed hdmod the player's real save and the HD
+--- campaign opened with everything already unlocked.
 local COPY_FILES = { "shaders_mod.hlsl" }
 
 --- Playlunky merges every `*_mod.str` it finds into one string file.
@@ -285,12 +288,84 @@ local function globFiles(dir)
     return found
 end
 
+--- Every file below a folder, by its path in there.
+--- @param dir string
+--- @return string[]
+local function filesBelow(dir)
+    local found, from = {}, win(dir) .. "\\"
+    -- (`dir /s` says the full path of each)
+    for path in shell(string.format('dir /b /s /a-d "%s"', win(dir))):gmatch("[^\r\n]+") do
+        local at = path:find(from, 1, true)
+        if at ~= nil then
+            found[#found + 1] = path:sub(at + #from)
+        end
+    end
+    return found
+end
+
+--- Many commands, as few at a time as it takes: `cmd` takes 8191 characters, and starting it for each file would take minutes.
+--- @param commands string[]
+local function runAll(commands)
+    local line = ""
+    for _, command in ipairs(commands) do
+        if #line + #command > 7000 then
+            shell(line)
+            line = ""
+        end
+        line = line .. (line == "" and "" or " & ") .. command
+    end
+    if line ~= "" then
+        shell(line)
+    end
+end
+
+--- For each file one command, and before it the folder that the file goes into.
+--- @param files { from: string, to: string }[]
+--- @param command fun(from: string, to: string): string
+local function forEachFile(files, command)
+    local commands, made = {}, {}
+    for _, file in ipairs(files) do
+        local folder = file.to:match("^(.*)\\")
+        if not made[folder] then
+            made[folder] = true
+            commands[#commands + 1] = string.format('mkdir "%s"', folder)
+        end
+        commands[#commands + 1] = command(file.from, file.to)
+    end
+    runAll(commands)
+end
+
+local function LINK(from, to)
+    return string.format('mklink /H "%s" "%s"', to, from)
+end
+
+local function COPY(from, to)
+    return string.format('copy /y "%s" "%s" >nul', from, to)
+end
+
+--- The same as `mirrorTree` below with nothing but `cmd`. Proton has only a stand-in for PowerShell that does nothing, so
+--- until dev133 no mod with files of its own could be set up on Linux or a Steam Deck. Some PCs do not allow PowerShell.
+---
+--- Whole or not at all: a texture that is defined and not there ends the game without a word.
+--- @param source string
+--- @param dest string
+local function linkFiles(source, dest)
+    local names, files = filesBelow(source), {}
+    for i, name in ipairs(names) do
+        files[i] = { from = win(source) .. "\\" .. name, to = win(dest) .. "\\" .. name }
+    end
+    shell(string.format('mkdir "%s"', win(dest)))
+    forEachFile(files, LINK)
+    if #filesBelow(dest) ~= #names then
+        removeTree(dest)
+    end
+end
+
 --- Mirror a folder as real directories of hard links.
 --- @param source string
 --- @param dest string
---- @return string
 local function mirrorTree(source, dest)
-    return shell('powershell -NoProfile -ExecutionPolicy Bypass -Command "'
+    shell('powershell -NoProfile -ExecutionPolicy Bypass -Command "'
         .. "$ErrorActionPreference='SilentlyContinue';"
         .. "$s=(Resolve-Path -LiteralPath '" .. win(source) .. "').Path;"
         .. "$d='" .. win(dest) .. "';"
@@ -302,6 +377,359 @@ local function mirrorTree(source, dest)
         .. "if(-not(Test-Path -LiteralPath $t)){New-Item -ItemType HardLink -Path $t -Target $_.FullName|Out-Null}"
         .. "}"
         .. '"')
+    if not dirExists(dest) then
+        linkFiles(source, dest)
+    end
+end
+
+-- ------------------------------------------------------- pictures from anywhere, and updates of a mod
+--
+-- (dev135) What the game gets for a script's picture is what Playlunky has made of it for the pack whose script asks, and for a
+-- hosted mod that is ours. Until dev134 only LINK_DIRS came here. A mod that keeps its pictures anywhere else was without them.
+--
+-- So each of those is linked into PICTURES_DIR, every mod's in a folder of its own, and modHost.lua says that path to the game
+-- (`define_texture`). Nothing but pictures goes in there: Playlunky would run a `main.lua` out of any folder of ours. (What a script
+-- opens by itself, like a sound, is found in the mod's folder: modHost.lua, "the mod's own files".)
+--
+-- BROUGHT_FILE says how each of the mod's files was when it came here, and that is how an update of the mod is noticed. A hard link is
+-- another name for the file that was there when it was made. So what an update has replaced stays as it was here, and what is new is
+-- missing, while the mod's scripts are read in its own folder and are always the new ones. Until dev134 they met the old levels and
+-- pictures, until somebody took the tick away and set it again.
+
+local PICTURES_DIR = "mo_pictures"
+local BROUGHT_FILE = "mo_files.txt"
+
+--- How many starts in a row may ask for another one because of a mod's files. One that writes some of them itself would never run.
+local MOST_STARTS = 3
+
+local function endings(list)
+    local set = {}
+    for ending in list:gmatch("%w+") do
+        set[ending] = true
+    end
+    return set
+end
+
+--- What Playlunky converts for the game (its dds_conversion.cpp)...
+local PICTURES = endings("bmp dib jpeg jpg jpe jp2 png webp pbm pgm ppm sr ras tiff tif")
+--- ...and what else in LINK_DIRS is seen or heard, or is built from. Anything else in there may be something that the mod writes itself.
+local OTHERS = endings("dds lvl tok str fnb hlsl wav ogg mp3 flac wv opus mpc mpp bank")
+
+--- What a file of a mod is to us. nil: nothing that has to be here.
+--- @param name string # its path in the mod's folder
+--- @return "folder"|"picture"|"copy"|nil # from one of LINK_DIRS | a picture from anywhere else | one of the single files that are copied
+local function kindOf(name)
+    local low = name:lower()
+    local ending = low:match("%.(%w+)$") or ""
+    for _, dir in ipairs(LINK_DIRS) do
+        if low:sub(1, #dir + 1) == dir:lower() .. "/" then
+            return (PICTURES[ending] or OTHERS[ending]) and "folder" or nil
+        end
+    end
+    if PICTURES[ending] then
+        return not ("/" .. low):find("/.", 1, true) and "picture" or nil -- (not out of `.git` and the like)
+    end
+    if low:find("^[^/]*_mod%.str$") then
+        return "copy"
+    end
+    for _, file in ipairs(COPY_FILES) do
+        if low == file:lower() then
+            return "copy"
+        end
+    end
+    return nil
+end
+
+--- Where a file of a mod goes in our folder.
+--- @param packName string
+--- @param name string
+--- @return string
+local function placeOf(packName, name)
+    return kindOf(name) == "picture" and PICTURES_DIR .. "/" .. packName .. "/" .. name or name
+end
+
+--- Where Playlunky puts what it makes of a picture for the game.
+--- @param packName string
+--- @param name string
+--- @return string
+local function converted(packName, name)
+    return DB_DIR .. "/" .. packName .. "/" .. (name:gsub("%.[^./]*$", "")) .. ".DDS"
+end
+
+--- Every file below a folder: its path in there -> its size and time, in this PC's own way to write them.
+--- @param dir string
+--- @return table<string, string>? # nil: the list has no end. What it does not have would count as deleted
+local function stamps(dir)
+    local found, from, whole = {}, (win(dir) .. "\\"):lower(), false
+    for line in shell(string.format('(for /r "%s" %%i in (*) do @echo %%~zi*%%~ti*%%i) & echo that is all', win(dir)))
+        :gmatch("[^\r\n]+") do
+        local stamp, path = line:match("^(%d*%*[^*]*)%*(.-)%s*$")
+        local at = path ~= nil and path:lower():find(from, 1, true) or nil
+        if at ~= nil then
+            found[path:sub(at + #from):gsub("\\", "/")] = stamp
+        end
+        whole = line:find("^that is all%s*$") ~= nil
+    end
+    return whole and found or nil
+end
+
+--- What BROUGHT_FILE says: mod -> path in its folder -> how the file was. NOT_HERE: it could not be brought.
+--- @type table<string, table<string, string>>?
+local brought = nil
+local starts = {} --- @type table<string, integer> # mod -> how many starts in a row have found something new of it
+local fresh = {}  --- @type table<string, boolean> # mods of which something has come in this start of the game
+local NOT_HERE = "*"
+
+local function readBrought()
+    if brought ~= nil then
+        return brought
+    end
+    brought = {}
+    local mod = nil
+    for line in (readTextFile(PackPath(BROUGHT_FILE)) or ""):gmatch("[^\r\n]+") do
+        local name, count = line:match("^%[(.*)%](%d*)$")
+        local stamp, path = line:match("^(%d*%*[^*]*)%*(.+)$")
+        if name ~= nil then
+            mod = name
+            brought[mod], starts[mod] = {}, tonumber(count)
+        elseif stamp ~= nil and mod ~= nil then
+            brought[mod][path] = stamp
+        end
+    end
+    return brought
+end
+
+local function writeBrought()
+    local mods, out = {}, {}
+    for mod, files in pairs(brought) do
+        if next(files) ~= nil then
+            mods[#mods + 1] = mod
+        end
+    end
+    table.sort(mods)
+    for _, mod in ipairs(mods) do
+        local names = {}
+        for name in pairs(brought[mod]) do
+            names[#names + 1] = name
+        end
+        table.sort(names)
+        out[#out + 1] = "[" .. mod .. "]" .. (starts[mod] or "")
+        for _, name in ipairs(names) do
+            out[#out + 1] = brought[mod][name] .. "*" .. name
+        end
+    end
+    if #out == 0 then
+        os.remove(PackPath(BROUGHT_FILE))
+    else
+        writeTextFile(PackPath(BROUGHT_FILE), table.concat(out, "\n") .. "\n")
+    end
+end
+
+local function isSame(a, b)
+    if type(a) ~= "table" or type(b) ~= "table" then
+        return a == b
+    end
+    for key, value in pairs(a) do
+        if not isSame(value, b[key]) then
+            return false
+        end
+    end
+    for key in pairs(b) do
+        if a[key] == nil then
+            return false
+        end
+    end
+    return true
+end
+
+--- Which of a pack's own pictures go over the game's (INFO_FILE), as it is once we have written it down.
+--- @param path string
+--- @return table?
+local function spriteMap(path)
+    local map = nil
+    pcall(function()
+        map = NetJson.decode(NetJson.encode(NetJson.decode(readTextFile(path)).image_map))
+    end)
+    return type(map) == "table" and map or nil
+end
+
+--- Bring files of a mod here. Those that cannot be linked are copied: not every drive has hard links.
+--- @param packName string
+--- @param names string[]
+local function bring(packName, names)
+    local links, copies = {}, {}
+    for _, name in ipairs(names) do
+        local place = placeOf(packName, name)
+        local file = { from = win(PACKS_DIR .. "/" .. packName .. "/" .. name), to = win(assetPath(place)), place = place }
+        local list = kindOf(name) == "copy" and copies or links
+        list[#list + 1] = file
+    end
+    forEachFile(links, LINK)
+    for _, file in ipairs(links) do
+        if not fileExists(PackPath(file.place)) then
+            copies[#copies + 1] = file
+        end
+    end
+    forEachFile(copies, COPY)
+end
+
+--- Have what this mod needs here, as it is in the mod's folder now. Asked for every ticked mod at each start of the game. Mostly there is
+--- nothing to do, and that takes one look at the mod's folder.
+--- @param packName string
+--- @return string[] steps, boolean anew # true: its pictures go over the game's in another way now, which takes `apply`
+function module.refresh(packName)
+    local steps, root = {}, PACKS_DIR .. "/" .. packName
+    local owns = module.assetSource() == packName -- (else LINK_DIRS are another mod's, or nobody's)
+    if owns and not isSame(spriteMap(root .. "/" .. INFO_FILE), spriteMap(assetPath(INFO_FILE))) then
+        return steps, true
+    end
+
+    local all, theirs = stamps(root), {}
+    if all == nil then
+        return steps, false
+    end
+    for name, stamp in pairs(all) do
+        local kind = kindOf(name)
+        if kind == "picture" or kind ~= nil and owns then
+            theirs[name] = stamp
+        end
+    end
+    if isSame(theirs, readBrought()[packName] or {}) then
+        if starts[packName] ~= nil then
+            starts[packName] = nil
+            writeBrought()
+        end
+        return steps, false
+    end
+
+    -- What of it is here, by its place in small letters: Windows does not mind how a name is written.
+    local ours, own, present = {}, (PICTURES_DIR .. "/" .. packName .. "/"):lower(), stamps(assetPath())
+    if present == nil then
+        return steps, false
+    end
+    for place, stamp in pairs(present) do
+        local low = place:lower()
+        if low:sub(1, #own) == own or owns and kindOf(place) ~= nil and kindOf(place) ~= "picture" then
+            ours[low] = { place = place, stamp = stamp }
+        end
+    end
+    local now, wanted, here, gone = {}, {}, 0, 0
+    for name, stamp in pairs(theirs) do
+        local low = placeOf(packName, name):lower()
+        now[name] = stamp
+        if ours[low] ~= nil and ours[low].stamp == stamp then
+            ours[low] = nil
+        else
+            now[name] = NOT_HERE
+            wanted[#wanted + 1] = name
+        end
+    end
+    -- What is left is from before an update. It goes first: a link cannot be made where there is a file.
+    local stuck = {}
+    for low, file in pairs(ours) do
+        os.remove(PackPath(file.place))
+        if fileExists(PackPath(file.place)) then
+            stuck[low] = true
+            now[file.place] = NOT_HERE -- (so that the next start looks again)
+        else
+            gone = gone + 1
+        end
+    end
+    bring(packName, wanted)
+    local missing = {}
+    for _, name in ipairs(wanted) do
+        local place = placeOf(packName, name)
+        if not stuck[place:lower()] and fileExists(PackPath(place)) then
+            now[name] = theirs[name]
+            here = here + 1
+        else
+            missing[#missing + 1] = name
+        end
+    end
+    if here + gone > 0 then
+        starts[packName] = (starts[packName] or 0) + 1
+        fresh[packName] = starts[packName] <= MOST_STARTS
+        steps[#steps + 1] = string.format("%s: %d of its files have come here, %d old ones are gone%s", packName, here, gone,
+            fresh[packName] and "" or string.format(". It has changed before each of the last %d starts, so it is played as it"
+                .. " is", starts[packName]))
+    else
+        starts[packName] = nil
+    end
+    if #missing > 0 then
+        table.sort(missing)
+        steps[#steps + 1] = string.format("%s: %d of its files COULD NOT be brought here: %s%s", packName, #missing,
+            table.concat(missing, ", ", 1, math.min(#missing, 5)), #missing > 5 and "..." or "")
+    end
+    brought[packName] = now
+    writeBrought()
+    return steps, false
+end
+
+--- Has something of this mod come here since the game was started? Then Playlunky does not know it yet.
+--- @param packName string
+--- @return boolean
+function module.isFresh(packName)
+    return fresh[packName] == true
+end
+
+--- By which path the game gets a picture that a mod keeps outside of LINK_DIRS.
+--- @param packName string
+--- @param path string # as the mod says it
+--- @return string? place, string? why # nil: it is not here, or (with `why`) the game would close if it were asked for it
+function module.picture(packName, path)
+    local place = PICTURES_DIR .. "/" .. packName .. "/" .. path:gsub("\\", "/"):gsub("^%./", "")
+    if not fileExists(PackPath(place)) then
+        return nil
+    elseif not fileExists(converted(PackDir(), place)) then
+        return nil, "Playlunky has not converted it"
+    end
+    return place
+end
+
+--- Playlunky converts what is in our folder as the game starts. Should it have left a picture out, then what it made of that one while the
+--- mod was played by itself is as good.
+--- @param packName string
+--- @return string[] steps
+function module.lendPictures(packName)
+    local files = {}
+    for name in pairs(readBrought()[packName] or {}) do
+        local from, to = converted(packName, name), converted(PackDir(), placeOf(packName, name))
+        if kindOf(name) == "picture" and not fileExists(to) and fileExists(from) then
+            files[#files + 1] = { from = win(from), to = win(to) }
+        end
+    end
+    forEachFile(files, LINK)
+    return #files > 0 and { string.format("%s: %d pictures are as Playlunky has made them for the mod itself", packName, #files) } or {}
+end
+
+--- Take these pictures out again, but for those of the mods in `stays`.
+--- @param stays table<string, boolean>
+--- @return string[] steps
+local function clearPictures(stays)
+    local steps, root, changed = {}, assetPath(PICTURES_DIR), false
+    local made = DB_DIR .. "/" .. PackDir() .. "/" .. PICTURES_DIR
+    for line in shell(string.format('if exist "%s\\" dir /b /ad "%s"', win(root), win(root))):gmatch("[^\r\n]+") do
+        local mod = line:match("^%s*(.-)%s*$")
+        if mod ~= "" and not stays[mod] and dirExists(root .. "/" .. mod) then
+            removeTree(made .. "/" .. mod)
+            steps[#steps + 1] = "the pictures of " .. mod .. (removeTree(root .. "/" .. mod) and " removed"
+                or " COULD NOT be removed (the game has them open)")
+        end
+    end
+    if #steps > 0 then
+        -- Its list says of each picture that it is done, and one that comes back would not be converted again.
+        os.remove(DB_DIR .. "/" .. PackDir() .. "/mod.db")
+        shell(string.format('rmdir "%s" & rmdir "%s"', win(root), win(made))) -- (one stays if there is still something in it)
+    end
+    for mod in pairs(readBrought()) do
+        if not stays[mod] then
+            brought[mod], starts[mod], changed = nil, nil, true
+        end
+    end
+    if changed then
+        writeBrought()
+    end
+    return steps
 end
 
 -- ------------------------------------------------------------------- discovery
@@ -361,7 +789,9 @@ function module.assetSource()
     if body == nil then
         return nil
     end
-    return (body:gsub("%s+", ""))
+    -- Only the ends: a folder's name may have spaces in it. Until dev132 they went as well, so the assets of
+    -- "Some Mod" were never its own. Each start took them out and built them again, and hosted nothing.
+    return body:match("^%s*(.-)%s*$")
 end
 
 --- The packs currently armed for hosting, read from the flag file.
@@ -372,7 +802,7 @@ function module.selection()
     if body == nil then
         return names
     end
-    for name in body:gmatch("[^\r\n,]+") do
+    for name in body:gmatch("[^\r\n]+") do -- (as modHost's requestedPacks: a name may have a comma in it)
         local trimmed = name:gsub("^%s+", ""):gsub("%s+$", "")
         if trimmed ~= "" then
             names[#names + 1] = trimmed
@@ -397,7 +827,7 @@ end
 --- this pack under those exact names, so a second asset-bearing mod has nowhere to
 --- go. Script-only mods have no such problem and any number can be hosted together.
 --- @param wanted string[]
---- @return string[] accepted, string[] rejected, string[] notes
+--- @return string[] accepted, string[] rejected, string[] notes, string? owner # whose assets it will be
 function module.plan(wanted)
     local accepted, rejected, notes = {}, {}, {}
     local assetOwner = nil
@@ -414,7 +844,7 @@ function module.plan(wanted)
                 .. " Only one mod with assets can be hosted at a time.", name, assetOwner)
         end
     end
-    return accepted, rejected, notes
+    return accepted, rejected, notes, assetOwner
 end
 
 --- Which pack in a selection claims the asset folders, if any.
@@ -427,6 +857,29 @@ local function assetOwnerOf(names)
         end
     end
     return nil
+end
+
+--- The ticked mod with files of its own, as `migrate` found it at the start and `apply` changed it. Kept, because
+--- looking for it starts a program or three for every mod.
+local holder = nil
+
+--- @return string?
+function module.assetHolder()
+    return holder
+end
+
+--- Whose `savegame.sav` the next start has goes by the ticks as well. What a mod has here is never deleted (src/saveShare.lua).
+--- @param mods string[] # the ticked mods from now on
+--- @param first string? # the one of them with files of its own
+--- @param steps string[] # what was done is added here
+local function handProgress(mods, first, steps)
+    if SaveShare ~= nil and SaveShare.handOver ~= nil then
+        local before = { mods = module.selection(), first = holder }
+        for _, step in ipairs(SaveShare.handOver(before, { mods = mods, first = first })) do
+            steps[#steps + 1] = step
+        end
+    end
+    holder = first
 end
 
 -- ------------------------------------------------------------------ load order
@@ -513,7 +966,7 @@ end
 
 -- ------------------------------------------------------------ assets in, out
 
---- Remove every trace of a hosted mod from this pack.
+--- Remove every trace of a hosted mod from this pack, but for what the player has reached in it.
 ---
 --- Unconditional, and called before every build. Nothing is kept because it looks
 --- current: deciding what to keep is how one mod ended up serving another mod's
@@ -551,12 +1004,6 @@ local function clearAssets()
     for _, name in ipairs(COPY_FILES) do
         files[#files + 1] = name
     end
-    -- the seeded save files too: a different mod means a different progression
-    if SaveShare ~= nil and SaveShare.artifacts ~= nil then
-        for _, name in ipairs(SaveShare.artifacts()) do
-            files[#files + 1] = name
-        end
-    end
     for _, name in ipairs(globFiles(PACKS_DIR .. "/" .. PackDir())) do
         files[#files + 1] = name
     end
@@ -566,8 +1013,9 @@ local function clearAssets()
             steps[#steps + 1] = name .. " removed"
         end
     end
+    -- (Only then: what Playlunky has made of pictures from anywhere stays, and it would make all of them again.)
     local cache = DB_DIR .. "/" .. PackDir() .. "/mod.db"
-    if fileExists(cache) then
+    if #steps > 0 and fileExists(cache) then
         os.remove(cache)
         steps[#steps + 1] = "conversion cache cleared"
     end
@@ -626,14 +1074,6 @@ local function buildAssets(packName)
             shell(string.format('copy /y "%s" "%s" >nul',
                 win(source), win(assetPath(name))))
             steps[#steps + 1] = name .. " copied"
-        end
-    end
-    -- The mod's progression, seeded ONCE. See COPY_FILES for why it is not in
-    -- that list.
-    if SaveShare ~= nil and SaveShare.seedFrom ~= nil then
-        local seeded = SaveShare.seedFrom(packName)
-        if seeded > 0 then
-            steps[#steps + 1] = seeded .. " save file(s) seeded from the mod"
         end
     end
 
@@ -711,8 +1151,16 @@ function module.migrate()
     local steps = {}
     local armed = assetOwnerOf(module.selection())
     local here = module.assetSource()
+    holder = armed
     if armed == nil or here ~= armed then
         steps = clearAssets()
+    end
+    local ticked = {}
+    for _, name in ipairs(module.selection()) do
+        ticked[name] = true
+    end
+    for _, step in ipairs(clearPictures(ticked)) do
+        steps[#steps + 1] = step
     end
     for _, path in ipairs({ PACKS_DIR .. "/" .. LEGACY_ASSET_PACK,
                             DB_DIR .. "/" .. LEGACY_ASSET_PACK }) do
@@ -783,8 +1231,7 @@ end
 --- @param wanted string[]
 --- @return table report
 function module.apply(wanted)
-    local accepted, rejected, notes = module.plan(wanted)
-    local owner = assetOwnerOf(accepted)
+    local accepted, rejected, notes, owner = module.plan(wanted)
 
     -- Always from scratch. Rebuilding costs a moment; deciding what to keep is how
     -- the previous design ended up serving one mod's files under another mod's name.
@@ -799,6 +1246,7 @@ function module.apply(wanted)
         return {
             accepted = {},
             rejected = rejected,
+            owner = owner,
             notes = notes,
             steps = steps,
             changed = {},
@@ -810,6 +1258,21 @@ function module.apply(wanted)
             steps[#steps + 1] = owner .. ": " .. step
         end
     end
+    local stays = {}
+    for _, name in ipairs(accepted) do
+        stays[name] = true
+    end
+    for _, step in ipairs(clearPictures(stays)) do
+        steps[#steps + 1] = step
+    end
+    brought, starts = {}, {} -- (and look at everything, not only at what has changed)
+    writeBrought()
+    for _, name in ipairs(accepted) do
+        for _, step in ipairs((module.refresh(name))) do
+            steps[#steps + 1] = step
+        end
+    end
+    handProgress(accepted, owner, steps)
 
     local changed = rewriteLoadOrder(accepted)
     if not writeSelection(accepted) then
@@ -819,6 +1282,7 @@ function module.apply(wanted)
     return {
         accepted = accepted,
         rejected = rejected,
+        owner = owner,
         notes = notes,
         steps = steps,
         changed = changed,
@@ -833,6 +1297,10 @@ function module.clear()
         steps[#steps + 1] = "CLOSE Spelunky and start it again -- the rest is removed"
             .. " on the next launch, before anything is mounted"
     end
+    for _, step in ipairs(clearPictures({})) do
+        steps[#steps + 1] = step
+    end
+    handProgress({}, nil, steps)
     local changed = rewriteLoadOrder({})
     writeSelection({})
     return { accepted = {}, rejected = {}, notes = {}, steps = steps, changed = changed }

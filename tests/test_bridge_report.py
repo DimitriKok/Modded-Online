@@ -188,6 +188,16 @@ def test_the_bridge_relays_with_its_console_gone(tmp_path):
         game_in.close()
 
 
+@pytest.mark.parametrize("name", ["relay.exmaple.invalid", "relay..org"])
+def test_a_name_that_leads_nowhere(tmp_path, name):
+    """The game looks for that line, and says so without waiting for the rest (netCore.lua)."""
+    copy = tmp_path / "client_bridge.py"
+    copy.write_text(BRIDGE.read_text(encoding="utf-8"), encoding="utf-8")
+    assert subprocess.run([sys.executable, str(copy), name, "26000"], capture_output=True, timeout=60).returncode == 1
+    [line] = (tmp_path / "client_bridge.log").read_text(encoding="utf-8").splitlines()
+    assert line.startswith("no address for " + name + ": ")
+
+
 # ------------------------------------------------- under Wine: what Python said
 
 def wine_game(game):

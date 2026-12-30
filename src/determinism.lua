@@ -121,62 +121,95 @@ end
 --- `netCore.lua:183` seeds it from the wall clock to build a client id, which is
 --- exactly the kind of unsynced value that must never touch a mod's stream.
 ---
---- So each hosted mod gets a private xorshift64*. It does not need to match Lua's
---- xoshiro256\*\*; it needs both machines to produce the same sequence from the same
---- seed, which a fixed algorithm in pure Lua guarantees across Lua builds too.
+--- So each hosted mod gets a private generator, splitmix64. It does not need to match
+--- Lua's xoshiro256\*\*; it needs both machines to produce the same sequence from the
+--- same seed, which a fixed algorithm in pure Lua guarantees across Lua builds too.
+---
+--- What it also needs is that every bit of a seed changes every bit of a roll. In a room
+--- it gets a new seed at every moment all machines share (each step of a load, each floor,
+--- each frame), and all of those are the run's one seed with a few bits turned. Until
+--- dev137 it was xorshift64*, and that carries such a difference through as it is: what
+--- `math.random(4)` came to as a run began said for certain what it would come to at any
+--- later moment, and `math.random(2)` likewise. Each choice by itself was even, so a mod
+--- that picks an area as the run begins and a boss three floors on had one boss to each
+--- area, in every run (tests/test_mod_dice.py).
 --- @param seed integer
+--- @param own integer? # what sets this mod's rolls apart from another's at the same moment
 --- @return table # { random = fun, randomseed = fun }
-function module.newGenerator(seed)
+function module.newGenerator(seed, own)
+    own = math.tointeger(own) or 0
     local state = 0
 
-    --- xorshift64*, on the full 64 bits.
-    ---
-    --- Lua 5.4 integers ARE 64-bit and both multiply and shift-left wrap, so the
-    --- algorithm needs no masking — and masking is not harmless. Clamping the state
-    --- to 63 bits cost the top bit of every output, which made `random()` return
-    --- values only in [0, 0.5): half the range never appeared. A bucket test caught
-    --- it, which is why there is one in the suite.
+    --- Lua 5.4 integers ARE 64-bit and both multiply and add wrap, so the algorithm
+    --- needs no masking, and `>>` is logical.
     local function step()
-        state = state ~ (state >> 12)
-        state = state ~ (state << 25)
-        state = state ~ (state >> 27)
-        return state * 0x2545F4914F6CDD1D
+        state = state + 0x9E3779B97F4A7C15
+        local z = state
+        z = (z ~ (z >> 30)) * 0xBF58476D1CE4E5B9
+        z = (z ~ (z >> 27)) * 0x94D049BB133111EB
+        return z ~ (z >> 31)
     end
 
-    local function reseed(x)
-        -- 0 is a fixed point of xorshift, so the state must never be zero
-        state = math.floor(tonumber(x) or 0) ~ 0x9E3779B97F4A7C15
-        if state == 0 then
-            state = 0x9E3779B97F4A7C15
+    --- @param v any
+    --- @return integer? # nil: no whole number that Lua could hold
+    local function whole(v)
+        return math.tointeger(math.floor(v))
+    end
+
+    --- Lua's own takes one number or two, and with none a seed by chance. Nobody else
+    --- would have that one, so ours goes on from where it is: another one each time, and
+    --- the same on every machine. It gives back the two that it has gone by, as Lua's does.
+    --- @param x any
+    --- @param y any
+    --- @return integer, integer
+    local function reseed(x, y)
+        local a, b = 0, 0
+        if x == nil then
+            a = step()
+        else
+            a, b = whole(tonumber(x) or 0) or 0, whole(tonumber(y) or 0) or 0
         end
-        -- discard a few, so seeds differing only in low bits diverge immediately
-        for _ = 1, 8 do
-            step()
+        state = a ~ own
+        if b ~= 0 then -- (0 is what Lua takes where there is only one)
+            state = step() ~ b
         end
+        return a, b
     end
 
     reseed(seed)
 
-    --- Lua's own contract: no args -> [0,1); one arg m -> 1..m; two -> m..n.
+    --- Lua's own contract: no args -> [0,1); one arg m -> 1..m, and 0 -> all 64 bits;
+    --- two -> m..n.
     local function random(m, n)
         if m == nil then
-            -- `>>` is logical in Lua, so this is 53 non-negative bits whatever the
-            -- sign of the step output, and 2^53 is the exact float mantissa limit
+            -- 53 non-negative bits, and 2^53 is the exact float mantissa limit
             return (step() >> 11) * (1.0 / 9007199254740992.0)
         end
-        m = math.floor(m)
+        m = whole(m)
         if n == nil then
-            n = m
-            m = 1
+            if m == 0 then
+                return step()
+            end
+            m, n = 1, m
         else
-            n = math.floor(n)
+            n = whole(n)
+        end
+        if m == nil or n == nil then
+            error("bad argument to 'random' (number has no integer representation)", 2)
         end
         if m > n then
             error("bad argument to 'random' (interval is empty)", 2)
         end
-        -- >> 1 first: a negative step output would make % return a negative index.
-        -- The modulo bias is identical on every machine, which is what matters here.
-        return m + (step() >> 1) % (n - m + 1)
+        local span = n - m -- in 64 bits: that of the widest ones comes out negative
+        if span >= 0 and span < math.maxinteger then
+            -- >> 1 first: a negative step output would make % return a negative index
+            return m + (step() >> 1) % (span + 1)
+        end
+        local r
+        repeat
+            r = step()
+        until not math.ult(span, r)
+        return m + r
     end
 
     return { random = random, randomseed = reseed }
@@ -295,18 +328,36 @@ end
 
 -- ------------------------------------------------------------------- the clock
 
---- `get_frame` and `get_ms` for a hosted mod, derived from simulated state.
+--- `get_frame` and `get_ms` for the hosted mods, derived from simulated state.
 ---
---- The engine's own advance with the RENDER loop — uncapped on borderless, still
---- ticking through loading screens, pauses and lockstep stalls — so any mod logic
---- keyed to them fires on different frames per machine. The absolute value is worse
---- still: it starts from however many frames this machine happened to render before
---- the mod loaded, so `get_frame() % N` is out of phase on frame one.
---- @return table # { frame, ms, invalidate, tick, newRun }
+--- The engine's own go on through loading screens, menus and lockstep stalls (`get_ms`
+--- by the PC's clock), so any mod logic keyed to them fires on different frames per
+--- machine. So they go by the run's time (`time_total`), which is the same on every
+--- machine. But that begins at 0 with every run, and a mod's clock must not: backwards
+--- leaves its pending deadlines minutes in the future (a track of music hung for
+--- minutes). So it goes on from where it was.
+---
+--- IN A ROOM `get_frame` IS THE SAME NUMBER ON EVERY GAME (dev139). Where it goes on
+--- from was each game's own until then: 4401 on one that had been played on before the
+--- room was opened, and 79 on the other. So what a mod does whenever
+--- `get_frame() % 35 == 0` came at other moments on each, and with one player on a
+--- slower line they came apart by one more frame at every restart from the second on. Now
+--- the relay names a number with every run, higher than any game's (`clk`, name_clock in
+--- server/server.py), and every game's count goes there with its own warp into it, stands
+--- until the floor is built, and goes on with the run's time (module.clockTo).
+---   `get_ms` stays each game's own, and without a jump. A mod measures with it how long
+--- something lasts, or has been heard: HDmod's music does.
+---
+--- It moves as an update ends, at the start of the passes for a frame and for a load, and
+--- with our own warp, and never because a mod asks. So nothing that it is told depends on
+--- whether it has asked before. Until dev138 it did: the first question after a frame was
+--- answered with where the update had got to by then.
+--- @return table # { rawSimFrame, frame, ms, sample, goTo, goOn, timeIs, goesOn, tickLocal, state, setState }
 function module.newClock()
-    local base, lastTotal = 0, 0
+    local base, last = 0, 0 -- the count is `base` more than the run's time, which was `last`
+    local value, own = 0, 0 -- the count, and how much more this game's own is, for get_ms
+    local stands = false -- it has been told a number, and the floor for that is not here yet
     local localFrame = 0
-    local valid, value = false, 0
 
     local function rawSimFrame()
         local ok, s = pcall(get_local_state)
@@ -320,36 +371,137 @@ function module.newClock()
         return localFrame -- outside a run (menus/camp): a monotonic local fallback
     end
 
-    --- Memoized per simulated frame. Mods call get_frame from per-entity update
-    --- paths, so this ran once per live entity per frame to read a number that
-    --- cannot change within the frame.
-    local function simFrame()
-        if valid then
-            return value
-        end
+    --- The head of a pass: how far the run's time is now.
+    local function sample()
         local total = rawSimFrame()
-        if total < lastTotal then
-            -- A restart zeroes time_total. Carry the elapsed time FORWARD rather
-            -- than jumping: the clock must not move discontinuously in either
-            -- direction. Backwards leaves pending deadlines minutes in the future
-            -- (a track fades forever); forwards makes every deadline instantly
-            -- overdue (the whole queue fires at once and songs overlap). Both have
-            -- been seen for real. +1 keeps it strictly increasing.
-            base = base + lastTotal + 1
+        if not stands then
+            if total < last then
+                -- A restart zeroes time_total. Carry the elapsed time FORWARD rather
+                -- than jumping: backwards leaves pending deadlines minutes in the future
+                -- (a track fades forever); forwards makes every deadline instantly
+                -- overdue (the whole queue fires at once and songs overlap). Both have
+                -- been seen for real. +1 keeps it strictly increasing.
+                base = base + last + 1
+            end
+            value = base + total
         end
-        lastTotal = total
-        value = base + total
-        valid = true
-        return value
+        last = total
     end
+
+    sample() -- (a mod may ask while it is being loaded)
 
     return {
         rawSimFrame = rawSimFrame,
-        frame = simFrame,
-        ms = function() return simFrame() * (1000.0 / 60.0) end,
-        invalidate = function() valid = false end,
+        frame = function() return value end,
+        ms = function() return (value + own) * (1000.0 / 60.0) end,
+        sample = sample,
+        --- To the number that every game goes to, and stand there: whatever the run's time does on
+        --- the way to that floor (a new run zeroes it, one that is loaded again has it put back).
+        --- @param n integer? # nil: none was named. It stands where it is, and goes on from there
+        goTo = function(n)
+            n = n or value
+            own, value, stands = own + value - n, n, true
+        end,
+        --- The floor is about to be built. The run's time is what every game has by now, as the
+        --- last pass has found it.
+        goOn = function()
+            if stands then
+                stands, base = false, value - last
+            end
+        end,
+        --- The run's time was not what every other game has, and has been put right (EventSync, at a door).
+        --- That is no new run: the count goes along, and is the others' again. What `get_ms` says does not jump.
+        --- @param total integer
+        timeIs = function(total)
+            if not stands then
+                own, value = own + last - total, base + total
+            end
+            last = total
+        end,
+        --- An update is over, whatever comes at the end of it.
+        goesOn = function()
+            if not stands then
+                sample()
+            end
+        end,
         tickLocal = function() localFrame = localFrame + 1 end,
+        --- Where the clock is, for a rollback (src/rollback.lua): loading a save puts
+        --- time_total BACK, which `sample` above takes for a restart and carries the
+        --- clock forward -- so a replay would read other frame numbers than the first
+        --- time through. A checkpoint keeps this, and the load puts it back.
+        --- @return table
+        state = function()
+            return { base = base, last = last, value = value, own = own, stands = stands, localFrame = localFrame }
+        end,
+        --- @param s table
+        setState = function(s)
+            if type(s) ~= "table" then
+                return
+            end
+            base = math.tointeger(s.base) or base
+            last = math.tointeger(s.last) or last
+            value = math.tointeger(s.value) or value
+            own = math.tointeger(s.own) or own
+            stands = s.stands == true
+            localFrame = math.tointeger(s.localFrame) or localFrame
+        end,
     }
+end
+
+-- One for all hosted mods: what one of them says to another by it is the same number then, and a game
+-- has one to tell the relay.
+local clock = nil
+local named = false -- it went where every game of the run went, so it is the same there
+
+--- How far the hosted mods' count of frames is here, or nil if none is hosted. The game says it to the
+--- relay (netCore).
+--- @return integer?
+function module.clockNow()
+    return clock ~= nil and clock.frame() or nil
+end
+
+--- ...and how far it is in the run, for who comes into it (serverReturn). nil if each game goes by its own.
+--- @return integer?
+function module.clockOfTheRun()
+    return named and module.clockNow() or nil
+end
+
+--- From here on that count says `n`, as on every other game of the run, and stands until the next
+--- floor is built. Even if it was further here: to be the same comes first. The relay names a number that
+--- nobody has reached, so that should not be. (The one that comes with the run, for who comes into it, is
+--- where the others are. On the simulation server's game it can be lower than its own.)
+--- @param n any # nil: none was named (a relay before 1.0.40)
+--- @param why string # for the log
+function module.clockTo(n, why)
+    if clock == nil then
+        return
+    end
+    n = math.tointeger(tonumber(n))
+    local was = clock.frame()
+    clock.goTo(n)
+    named = n ~= nil
+    local is, desyncLog = clock.frame(), rawget(_G, "DesyncLog")
+    if desyncLog ~= nil and desyncLog.event ~= nil then
+        pcall(desyncLog.event, "the mods' count of frames, %s: %s", why,
+            n == nil and string.format("the relay names none, so ours goes on from %d", was)
+            or string.format("%d on every game. Here it was at %d%s", is, was, is < was and ", SO IT GOES BACK" or ""))
+    end
+end
+
+--- The run's time (`state.time_total`) has been put right, and is `total` now.
+--- @param total integer
+function module.timeIs(total)
+    if clock ~= nil then
+        clock.timeIs(total)
+    end
+end
+
+--- That floor is being played. It goes on as the floor is built, so this is for one that was not said to
+--- be (EventSync.onGateEngaged).
+function module.clockGoesOn()
+    if clock ~= nil then
+        clock.goOn()
+    end
 end
 
 -- ------------------------------------------------------------- the water probe
@@ -589,7 +741,7 @@ end
 -- The surfaces were identical on both machines and so were the answers, the other
 -- way round: the host's first query got all 117 and its second none, the peer's
 -- first got none and its second all 117. Two of the mod's callbacks had swapped. A
--- player folded back into a run under way has a history shorter by the whole run,
+-- game that comes into a run under way has a history shorter by the whole run,
 -- so there every hook 2.5 registers gets a different id from the host's: every
 -- event, every frame.
 --
@@ -599,8 +751,12 @@ end
 -- returned when it reaches them. Ours that must come before the mod's (heads: our
 -- state sync before a level loads, the mod's random generator reseeded) run first,
 -- and ours that must come after (tails) run last. Alone, every callback runs at the
--- engine's own turn, as it always did; and with no hosted callback for an event,
--- ours run at their own turn too, so nothing changes without a hosted mod.
+-- engine's own turn, as it always did.
+--
+-- With no hosted callback for an event, ours are run in the same way, in a room or not
+-- (dev136). Until then each ran at its own turn, and some of them count on the others:
+-- the host sends the run to who comes into it from two callbacks for one load. Whether
+-- they were in that order was up to the ids, and so to each build and each mod.
 --
 -- What the engine does with a callback's answer is kept, event by event:
 --   * "stop" (PRE_LOAD_SCREEN, PRE_LEVEL_CREATION, PRE_LEVEL_DESTRUCTION): the
@@ -612,6 +768,10 @@ end
 --   * "all": every callback runs, and their answers are not used.
 -- Only a real boolean true counts, as in the engine, which converts strictly
 -- (handle_function: anything else is an "Unexpected return type").
+-- For RESET and LOADING the engine looks at the state anew before each callback. So
+-- if one of our heads takes back what the event is about, the mods' are not to hear
+-- of it, and it returns false (dev136, eventSync's hidePress: a restart that somebody
+-- pressed alone).
 --
 -- Where the engine's own behaviour depends on the map, the batch picks one answer
 -- and gives it on every machine:
@@ -632,6 +792,27 @@ end
 -- pass has had one (or the one that stopped it has): an event firing twice in one
 -- frame is two passes. A callback registered during a pass and reached after the
 -- others is still in that pass, and is not run twice.
+--
+-- THE END OF AN UPDATE (dev138). Nobody sends ON.LOADING, SCREEN, START, LEVEL and those
+-- of the other screens, FRAME and GAMEFRAME. At the end of every update the engine goes
+-- through all of a script's callbacks once, and runs each whose event has come since it
+-- did so last (Overlunky's LuaBackend::update). So a mod hears of a new floor in the
+-- order in which it registered its callbacks, whatever each is for, and it counts on
+-- that: what it sets up at ON.START is there at ON.LEVEL and at ON.FRAME. In a room each
+-- of these events had a pass of its own until dev137, and those that we have a head for
+-- came first. So a mod heard of the first floor before it heard that the run had begun,
+-- and went by what the last run had left. That is not the same on every machine.
+--   Now they are one pass: our heads, then the mods' callbacks for all of these events in
+-- the order in which they were registered, and our tails. Whichever of them the engine
+-- reaches first begins it (runTogether). Whether an event has come we have to work out for
+-- ourselves then, as the engine does (COMES), and once more at the turn of each callback:
+-- one of them can hold the world, or go somewhere else. An event that the engine has a
+-- callback run for, and that we have not seen coming, gets a pass of its own as before, and
+-- the log says so.
+--   ON.RESET, and ON.LOADING on the way out, have passes of their own after that one, in
+-- this order. We take back a restart there that somebody pressed alone, and see to where a
+-- load leads (eventSync's hidePress and afterTheMods). A floor's last frame comes before.
+--   None of this is done alone: there each of them runs at the engine's own turn.
 
 local LEVEL_NAMES_MAX = 64 -- names in a floor block's `level order` line
 -- Places named in a floor report's census of them (`og`), most callbacks first, and
@@ -642,6 +823,7 @@ local LEVEL_CENSUS_NAME = 40
 --- would keep a pass going for ever, here as in the engine.
 local ORDER_PASS_MAX = 4096
 
+local TAKEN_BACK = { RESET = true, LOADING = true } -- (see above)
 --- The events ordered in a room, and what the engine does with their answers.
 local ORDER_KINDS = {
     PRE_LOAD_SCREEN = "stop", POST_LOAD_SCREEN = "all",
@@ -650,10 +832,7 @@ local ORDER_KINDS = {
     POST_LEVEL_GENERATION = "all",
     PRE_LEVEL_CREATION = "stop", POST_LEVEL_CREATION = "all",
     PRE_LEVEL_DESTRUCTION = "stop", POST_LEVEL_DESTRUCTION = "all",
-    PRE_UPDATE = "any", POST_UPDATE = "all",
-    GAMEFRAME = "all", LEVEL = "all", LOADING = "all", SCREEN = "all",
-    TRANSITION = "all", CAMP = "all", START = "all", RESET = "all",
-    DEATH = "all", WIN = "all",
+    PRE_UPDATE = "any", POST_UPDATE = "all", RESET = "all",
 }
 --- Events that always fire between two firings of the one on the left, in the
 --- engine's update (StateUpdate: PRE_UPDATE, the update with any level load inside
@@ -672,11 +851,46 @@ local ORDER_CLOSERS = {
     POST_LEVEL_CREATION = { "PRE_LEVEL_CREATION", "PRE_UPDATE" },
     PRE_LEVEL_DESTRUCTION = { "POST_LEVEL_DESTRUCTION", "PRE_UPDATE" },
     POST_LEVEL_DESTRUCTION = { "PRE_LEVEL_DESTRUCTION", "PRE_UPDATE" },
-    GAMEFRAME = { "PRE_UPDATE" }, LEVEL = { "PRE_UPDATE" }, LOADING = { "PRE_UPDATE" },
-    SCREEN = { "PRE_UPDATE" }, TRANSITION = { "PRE_UPDATE" }, CAMP = { "PRE_UPDATE" },
-    START = { "PRE_UPDATE" }, RESET = { "PRE_UPDATE" }, DEATH = { "PRE_UPDATE" },
-    WIN = { "PRE_UPDATE" },
+    RESET = { "PRE_UPDATE" },
 }
+--- Those that come at the end of an update, in one pass (see above). Not the screens that
+--- there are in no run.
+local AT_THE_END = { "LOADING", "SCREEN", "START", "LEVEL", "CAMP", "TRANSITION", "DEATH", "SPACESHIP",
+    "WIN", "CREDITS", "SCORES", "CONSTELLATION", "RECAP", "FRAME", "GAMEFRAME" }
+for _, name in ipairs(AT_THE_END) do
+    ORDER_KINDS[name], ORDER_CLOSERS[name] = "all", { "PRE_UPDATE" }
+end
+
+--- What that pass goes by.
+local ending = {
+    lists = { {}, {}, {} }, -- our heads, the mods' callbacks and our tails for all of those events
+    cleared = 0,        -- how many of the mods' in there are cleared by now
+    walks = 0,          -- how many are going through these lists right now
+    all = {},           -- the state of each of those events that somebody has registered for (orderOf)
+    named = {},         -- ...by name, with RESET
+    inRoom = nil,       -- whether the hosted mods are in a room
+    before = nil,       -- one of ours that looks first if it seems that a screen has been loaded (beforeLoaded)
+    -- the game as the engine last went through all callbacks, which is what it compares with (look)
+    known = false, screen = nil, loading = nil, time = nil, restarts = false,
+    frames = nil,       -- ...and how many frames it had counted by then: none as long as a screen fades
+    counted = nil,      -- the same at the end of the last update, before it goes through them
+    begins = false,     -- ON.PRE_UPDATE of an update that is not over yet has come
+    played = false,     -- ...of one that a replay plays, in the middle of the engine's own
+    stands = false,     -- ...and in which the engine would count no frame
+    blocked = false,    -- somebody has held that update: our gate, or a mod
+    updated = true,     -- an update has begun since we looked
+    closed = true,      -- ...and since the last such pass
+    frame = nil,        -- the engine frame of that one
+    count = 0,          -- how many there were
+    running = false,
+    state = nil,        -- the game's state, asked for once in each: the engine makes a new object each time
+    replays = false,    -- a replay goes through the end of an update that it has played
+    begun = {},         -- the events that are in it
+    floorBegins = false, -- ON.LEVEL comes in it
+    had = false,        -- a replay has been through the end of this update
+    said = 0,
+}
+local ENDING_SAID_MAX = 6 -- lines in the log about what the engine did otherwise than we thought
 
 --- event value -> its kind, and its name for the trace and the log
 local ORDER_KIND, ORDER_NAME = {}, {}
@@ -697,6 +911,127 @@ local closerFor = {}     -- event -> the passes its firing ends (see ORDER_CLOSE
 local orderSeq = 0       -- registrations so far, across every event: the order itself
 local orderById = {}     -- engine callback id -> the hosted entry it was registered for
 local orderRunning = nil -- the entry being run right now
+-- Every hosted entry, listed or cleared, by its engine id, until the engine has its
+-- registration cleared for good (dropOrdered): a load lists again the ones its save
+-- had listed (orderedRestore, dev103).
+local hostedEntries = {}
+local listedVersion = 0           -- moves on whenever a hosted entry is listed or cleared
+local listedSet, listedAt = nil, -1 -- the listed ones' ids as of listedVersion
+
+-- The events a rollback replay (rollback.lua) runs a pass of itself, once a replayed
+-- frame: update_state() is called from inside a POST_UPDATE pass, so the engine's own
+-- POST_UPDATE inside it reaches a pass already batching and runs nothing; and its
+-- scripts' update runs GAMEFRAME only when the engine frame has moved on, which in a
+-- replay it never does (the dev90 self-test measured 0.00 POST_UPDATE and 0.01
+-- GAMEFRAME per update_state). The engine's own firings of them are let go while one
+-- runs. ON.FRAME is run together with GAMEFRAME (dev138), so the engine's own is let go too.
+-- And so is whatever else has come at the end of such an update, as the way out of a floor
+-- does: the replay goes through the end of each update by itself, once it has seen to what comes
+-- before that (replayPass).
+local REPLAY_PASSES = { POST_UPDATE = true, GAMEFRAME = true, FRAME = true }
+
+--- @return boolean
+local function replaying()
+    local rb = rawget(_G, "Rollback")
+    return type(rb) == "table" and rb.resimulating == true
+end
+
+local FADED_IN = 3 -- `state.loading` once a screen is loaded: it begins to fade in
+local UNCOUNTED = 0x22 -- `state.pause` as a screen fades, and in the ankh's scene (PAUSE.FADE, PAUSE.ANKH): the engine counts no frames then
+local AT = {}      -- the numbers of the screens (SCREEN), read once: these are asked for at every callback's turn
+
+--- Has a new screen just been loaded, or this one once more? It looks the same if somebody has
+--- called off a load of ours that is under way. That one goes on first, and nothing has been loaded.
+--- @param st StateMemory
+--- @return boolean
+local function justLoaded(st)
+    if st.loading ~= FADED_IN or ending.loading == FADED_IN then
+        return false
+    end
+    if ending.before ~= nil then
+        pcall(ending.before, st)
+    end
+    return st.loading == FADED_IN
+end
+
+--- Is this a floor that has just been loaded? (`time_level` is 1 then, or 0 on one that opens
+--- with a scene.)
+--- @param st StateMemory
+--- @return boolean
+local function floorBegins(st)
+    return st.screen == AT.LEVEL and st.screen_last ~= AT.OPTIONS
+        and (st.screen ~= ending.screen or justLoaded(st) and (st.time_level or 0) <= 1)
+end
+
+--- Whether each event has come since the engine last went through the callbacks: word for
+--- word what the engine asks (LuaBackend::update). Only ON.LOADING on the way out is left out
+--- here: that has a pass of its own.
+local COMES = {
+    LOADING = justLoaded,
+    SCREEN = function(st)
+        return st.screen ~= ending.screen
+    end,
+    START = function(st)
+        return st.screen == AT.LEVEL and st.screen_last ~= AT.OPTIONS and st.level_count == 0
+            and justLoaded(st) and (st.time_level or 0) <= 1
+    end,
+    LEVEL = floorBegins,
+    CAMP = function(st)
+        return st.screen == AT.CAMP and st.screen_last ~= AT.OPTIONS
+            and (st.screen ~= ending.screen or justLoaded(st) and st.time_level == 1)
+    end,
+    FRAME = function(st)
+        return st.time_level ~= ending.time and st.screen == AT.LEVEL
+    end,
+    GAMEFRAME = function(st) -- (and only once for each frame of the engine, see isToCome)
+        if st.pause ~= 0 then
+            return false
+        end
+        local screen = st.screen
+        return screen >= AT.CAMP and screen <= AT.DEATH or screen == AT.ARENA_MATCH
+    end,
+}
+for _, name in ipairs({ "TRANSITION", "DEATH", "SPACESHIP", "WIN", "CREDITS", "SCORES", "CONSTELLATION",
+    "RECAP" }) do
+    COMES[name] = function(st)
+        return st.screen ~= ending.screen and st.screen == AT[name] and st.screen_last ~= AT.OPTIONS
+    end
+end
+
+--- @param st StateMemory
+--- @return boolean restarts, integer? loading
+local function wayOut(st)
+    return (st.quest_flags or 0) & 1 ~= 0, st.loading
+end
+
+--- ...before anything of what has come is run.
+--- @param st StateMemory
+--- @return boolean restarts, integer? loading
+local function wayOutAtFirst(st)
+    justLoaded(st)
+    return wayOut(st)
+end
+
+local function readGame()
+    if AT.LEVEL == nil then
+        for name, number in pairs(SCREEN) do
+            AT[name] = number
+        end
+    end
+    local st = get_local_state()
+    ending.screen, ending.time, ending.frames = st.screen, st.time_level, ending.counted
+    ending.restarts, ending.loading = wayOut(st)
+end
+
+--- The game as it is right after the engine went through the callbacks: when a picture is
+--- drawn, or else as the next update begins. Before anything of ours or of a mod's changes it.
+local function look()
+    if ending.updated and ending.inRoom ~= nil then
+        ending.updated = false
+        ending.known = pcall(readGame) and AT.LEVEL ~= nil and ending.screen ~= nil
+            and ending.loading ~= nil and ending.time ~= nil
+    end
+end
 
 --- What the batch ran on this floor, for the probe: how many, a running hash of
 --- where each one was defined, in order, the names in that order (as runs of one
@@ -730,6 +1065,28 @@ local function textHash(text)
         h = (h * 31 + text:byte(i)) % PROBE_HASH_MOD
     end
     return h
+end
+
+--- ...and where it was written in its mod, for the dice of one callback (`placed`). With the
+--- mod's folder and the way to the file from there: two files of a mod can have the same name.
+--- Not with what comes before, which is another one on each PC, nor with capital letters, which
+--- make no other file there.
+--- @param fn any
+--- @return string
+local function placeOf(fn)
+    local dbg = rawget(_G, "debug")
+    local ok, info = pcall(function() return dbg.getinfo(fn, "S") end)
+    if not ok or type(info) ~= "table" or type(info.source) ~= "string" then
+        return "?"
+    end
+    local source = info.source
+    if source:sub(1, 1) ~= "@" then -- a mod's own text, given to `load`
+        return #source .. source:sub(1, 200) .. ":" .. tostring(info.linedefined)
+    end
+    source = source:gsub("\\", "/"):lower()
+    local inPacks = source:match(".*()mods/packs/")
+    return (inPacks and source:sub(inPacks) or source:match("([^/]+)$") or source)
+        .. ":" .. tostring(info.linedefined)
 end
 
 --- A new ON.LEVEL pass, with nothing run in it yet.
@@ -829,12 +1186,93 @@ local function ensureClosers(ord)
                 list = {}
                 closerFor[value] = list
                 set_callback(function()
+                    -- a replay's own PRE_UPDATE does not end the POST_UPDATE pass the
+                    -- replay runs inside: the engine still has that pass's turns to
+                    -- hand out, and taking them for a new pass ran it all twice
+                    local inReplay = replaying()
                     for i = 1, #list do
-                        list[i].closed = true
+                        if not (inReplay and REPLAY_PASSES[list[i].name]) then
+                            list[i].closed = true
+                        end
                     end
                 end, value)
             end
             list[#list + 1] = ord
+        end
+    end
+end
+
+--- One line in the log about what the engine did otherwise than the pass at the end of an
+--- update has it. Never many: it would be the same each time.
+--- @param what string
+local function sayEnding(what, ...)
+    local log = rawget(_G, "DesyncLog")
+    if ending.said < ENDING_SAID_MAX and log ~= nil and type(log.event) == "function" then
+        ending.said = ending.said + 1
+        pcall(log.event, "ORDER: " .. what, ...)
+    end
+end
+
+--- Has the engine asked for all that we ran by ourselves? If not, we have another idea than
+--- the engine of when that event comes.
+local function checkEnding()
+    local begun = ending.begun
+    for i = #begun, 1, -1 do
+        local ord = begun[i]
+        if ord.sure and ord.expect > 0 and ord.seen == 0 then
+            sayEnding("ON.%s has run, and the engine has not asked for it (screen=%s loading=%s time=%s)",
+                ord.name, tostring(ending.screen), tostring(ending.loading), tostring(ending.time))
+        end
+        begun[i] = nil
+    end
+end
+
+--- When we look, and when an update begins and ends. Each comes before anything that a
+--- callback of ours or of a mod's does at that event, whichever of them the engine has
+--- first: one of them can begin a load, as our own warp does when a picture is drawn. So
+--- all of them ask for it, ours in callbacks.lua, and only the first time counts.
+local AROUND = {
+    GUIFRAME = function()
+        ending.begins = false
+        look()
+    end,
+    PRE_UPDATE = function()
+        if ending.begins then
+            return
+        end
+        ending.begins = true
+        look()
+        ending.updated, ending.closed, ending.had, ending.blocked = true, true, false, false
+        ending.played = replaying()
+        if ending.played then
+            local ok, st = pcall(get_local_state)
+            ending.stands = ok and (st.pause or 0) & UNCOUNTED ~= 0
+        end
+        if not ending.running then
+            checkEnding()
+        end
+    end,
+    POST_UPDATE = function()
+        if ending.begins then
+            ending.begins, ending.counted = false, enginePassFrame()
+        end
+    end,
+}
+function AROUND.BLOCKED_UPDATE()
+    AROUND.POST_UPDATE()
+    ending.blocked = true
+end
+
+local ensureEnding -- once
+ensureEnding = function()
+    ensureEnding = function() end
+    local on, callbacks = rawget(_G, "ON"), rawget(_G, "Callbacks")
+    local first = callbacks ~= nil and callbacks.first or {}
+    for _, name in ipairs({ "GUIFRAME", "PRE_UPDATE", "POST_UPDATE", "BLOCKED_UPDATE" }) do
+        local event = rawget(on, name)
+        if type(event) == "number" then
+            first[event] = AROUND[name]
+            set_callback(AROUND[name], event) -- (should none of ours be there for it)
         end
     end
 end
@@ -868,17 +1306,32 @@ local function orderOf(event)
             end
         end
         order[event] = ord
+        ord.around = AROUND[ord.name] -- (for a mod's callback, which can be the first)
+        if COMES[ord.name] ~= nil or ord.name == "RESET" then
+            ord.ending = true -- it comes at the end of an update...
+            ord.comes = COMES[ord.name] -- ...in the pass that they have in common
+            ord.eachFrame = ord.name == "FRAME" or ord.name == "GAMEFRAME"
+            ending.named[ord.name] = ord
+            if ord.comes ~= nil then
+                ending.all[#ending.all + 1] = ord
+            end
+            ensureEnding()
+        end
         ensureClosers(ord)
     end
     return ord
 end
 
---- Batch this event now? Only in a room, and only with one of the mod's callbacks for
---- it: ours alone are left to the engine, exactly as they always were.
+--- Batch this event now? With one of the mod's callbacks for it only in a room. Ours
+--- alone always, as soon as there are two of them.
 --- @param ord table
 --- @return boolean
 local function batchMode(ord)
-    if ord.mods <= 0 or ord.active == nil or not canBatch() then
+    if not canBatch() then
+        return false
+    elseif ord.mods <= 0 then
+        return #ord.entries > 1
+    elseif ord.active == nil then
         return false
     end
     local ok, active = pcall(ord.active)
@@ -900,6 +1353,35 @@ local function compactOrder(ord)
     end
     ord.entries = kept
     ord.dirty = false
+end
+
+--- The cleared ones out of the list for the end of an update, once there are some. Never
+--- while something goes through it.
+local function compactEnding()
+    if ending.cleared <= 32 or ending.walks > 0 then
+        return
+    end
+    local kept = {}
+    for _, e in ipairs(ending.lists[2]) do
+        if not e.cleared then
+            kept[#kept + 1] = e
+        end
+    end
+    ending.lists[2], ending.cleared = kept, 0
+end
+
+--- That list anew, with those that a load has brought back.
+local function relistEnding()
+    local list = {}
+    for _, ord in ipairs(ending.all) do
+        for _, e in ipairs(ord.entries) do
+            if e.phase == 2 and not e.cleared then
+                list[#list + 1] = e
+            end
+        end
+    end
+    table.sort(list, function(a, b) return a.seq < b.seq end)
+    ending.lists[2], ending.cleared = list, 0
 end
 
 --- Has every entry this pass expected had its turn? Then the next call the engine
@@ -925,6 +1407,7 @@ local function forgetOrdered(entry)
     end
     if entry.mod then
         ord.mods = ord.mods - 1
+        listedVersion = listedVersion + 1
     end
     -- one the pass was still waiting for: the engine will not reach it now
     if entry.expected == ord.pass and entry.seenPass ~= ord.pass then
@@ -934,6 +1417,10 @@ local function forgetOrdered(entry)
     end
     ord.dirty = true
     compactOrder(ord)
+    if ord.comes ~= nil and entry.phase == 2 then
+        ending.cleared = ending.cleared + 1
+        compactEnding()
+    end
 end
 
 --- The bottom of one entry's run, as a frame of its own. Never a tail call: the
@@ -1074,7 +1561,16 @@ local function runOrderedEntry(entry, ...)
             local okT, on = pcall(log.tracing)
             if okT and on == true then
                 mark = entryMark(entry)
-                pcall(log.frameMark, mark)
+                -- singly only with `full` in mo_trace.on (desyncLog, "how much of a
+                -- hosted mod the trace marks")
+                if type(log.hostedMark) == "function" then
+                    local okM, single = pcall(log.hostedMark, mark)
+                    if not (okM and single == true) then
+                        mark = nil
+                    end
+                else
+                    pcall(log.frameMark, mark)
+                end
             end
         end
         callbacks = rawget(_G, "Callbacks")
@@ -1123,11 +1619,82 @@ local function beginPass(ord, now)
     ord.expect, ord.seen = expect, 0
 end
 
+-- Room BSKU: same seed and all ten streams alike at gen[pre], but the first
+-- floor came out different. A hosted mod can already have chosen its layout by
+-- then. Before PRE_LEVEL_GENERATION, math.random still had the rolls left by the
+-- last local frame, and the engine streams at PRE_LOAD_SCREEN can be camp's.
+-- Each early pass gets its own stream. Within it, draw in registration order.
+-- RESET is the first of them: a mod may plan its run as it hears that one begins (dev136).
+local EARLY_LOAD = { RESET = true, LOADING = true, PRE_LOAD_SCREEN = true, PRE_LOAD_LEVEL_FILES = true }
+
+local function freshLoadSeed()
+    local sync = rawget(_G, "EventSync")
+    if sync ~= nil and sync.freshLoadSeed ~= nil then
+        return sync.freshLoadSeed()
+    end
+end
+
+--- Called between our heads and the mod's callbacks, only for an ordered pass.
+--- LOADING already isolates the engine per hook. The others share one temporary
+--- engine stream across the pass. Never reseed if we cannot put all ten back.
+local function beginFreshLoad(ord, seed)
+    local base = seed ~ textHash(ord.name)
+    local seeded = {}
+    for _, e in ipairs(ord.entries) do
+        if e.mod and not e.cleared and not seeded[e.generator] then
+            e.generator.randomseed(base)
+            seeded[e.generator] = true
+        end
+    end
+    if ord.name ~= "LOADING" then
+        local ok, saved = pcall(module.savePrng)
+        if ok and #saved == 10 then
+            pcall(seed_prng, base)
+            return saved
+        end
+    end
+end
+
+-- The first floor's report used to be the first look at the mod's run. Show
+-- which part of the load first made a different choice, where a digest exists.
+local function logFirstLoad(name, count)
+    local host, log = rawget(_G, "ModHost"), rawget(_G, "DesyncLog")
+    if log ~= nil and log.event ~= nil then
+        local digest = host ~= nil and host.runStateDigest ~= nil and host.runStateDigest()
+        local stage = count == nil and ("before " .. name)
+            or string.format("after %s (%d hosted callback%s)", name, count, count == 1 and "" or "s")
+        log.event("first load: %s, run state %s", stage,
+            digest and string.format("#%08X", digest) or "unavailable")
+    end
+end
+
+--- Run one entry in the pass of its event, and keep what it hands back until the engine
+--- reaches it.
+--- @param ord table
+--- @param e table
+--- @return any # what it returned: nothing if it threw
+local function runInPass(ord, e, ...)
+    local ok, ret, trace = runOrderedEntry(e, ...)
+    e.donePass = ord.pass
+    if ok then
+        e.ret, e.err = ret, nil
+    else
+        e.ret, e.err = nil, ret
+        if e.mod then
+            noteOrderedError(e, ret, trace)
+        end
+        ret = nil
+    end
+    if e.mod and ord.onRan ~= nil then
+        pcall(ord.onRan, e)
+    end
+    return ret
+end
+
 --- The whole pass, in order: our heads, the mod's callbacks, our tails, each in the
 --- order registered, including any registered while the pass runs.
 --- @param ord table
 local function runPass(ord, ...)
-    local pass = ord.pass
     local stopKind = ord.kind == "stop"
     local stopped = false
     if ord.onBatch ~= nil then
@@ -1135,35 +1702,255 @@ local function runPass(ord, ...)
     end
     ord.batching = true
     for phase = 1, 3 do
+        local seed, saved
+        if phase == 2 and not stopped and (EARLY_LOAD[ord.name]
+            or ord.name == "PRE_LEVEL_GENERATION" or ord.name == "POST_LEVEL_GENERATION") then
+            seed = freshLoadSeed()
+            if seed ~= nil and EARLY_LOAD[ord.name] then
+                if ord.name == "PRE_LOAD_SCREEN" then
+                    pcall(logFirstLoad, ord.name)
+                end
+                saved = beginFreshLoad(ord, seed)
+            end
+        end
         local list = ord.entries
         local i, ran = 1, 0
         while i <= #list and ran < ORDER_PASS_MAX do
             local e = list[i]
             if e.phase == phase and not e.cleared and not (stopped and phase < 3) then
                 ran = ran + 1
-                local ok, ret, trace = runOrderedEntry(e, ...)
-                e.donePass = pass
-                if ok then
-                    e.ret, e.err = ret, nil
-                    if stopKind and phase < 3 and ret == true then
-                        stopped = true
-                        ord.stopper = e
-                    end
-                else
-                    e.ret, e.err = nil, ret
-                    if e.mod then
-                        noteOrderedError(e, ret, trace)
-                    end
-                end
-                if e.mod and ord.onRan ~= nil then
-                    pcall(ord.onRan, e)
+                local ret = runInPass(ord, e, ...)
+                if stopKind and phase < 3 and ret == true then
+                    stopped = true
+                    ord.stopper = e
+                elseif phase == 1 and ret == false and TAKEN_BACK[ord.name] then
+                    stopped = true
                 end
             end
             i = i + 1
         end
+        -- runOrderedEntry catches even a throwing mod. Restore before our tails,
+        -- also on a load cancelled by a true return.
+        if saved ~= nil then
+            module.restorePrng(saved)
+        end
+        if seed ~= nil then
+            pcall(logFirstLoad, ord.name, ran)
+        end
     end
     ord.batching = false
     compactOrder(ord)
+end
+
+--- Are the hosted mods in a room? Then what comes at the end of an update is one pass.
+--- @return boolean
+local function inRoom()
+    if ending.inRoom == nil or not canBatch() then
+        return false
+    end
+    local ok, active = pcall(ending.inRoom)
+    return ok and active == true
+end
+
+--- Has it come in this update?
+--- @param ord table
+--- @return boolean
+local function hasCome(ord)
+    if ord.eachFrame then
+        if ending.had then
+            return false -- a replay has run it
+        elseif ending.replays and not ending.known then
+            return ending.state == nil or (ending.state.pause or 0) == 0 -- (as near as one can get)
+        end
+    end
+    return ending.known and ord.comes(ending.state)
+end
+
+--- Has the engine counted a frame for this update? In one that a replay plays it never does, so
+--- there we go by what its count hangs on.
+--- @param now integer
+--- @return boolean
+local function isCounted(now)
+    if ending.played then
+        return not ending.stands
+    end
+    return ending.frames ~= now
+end
+
+--- ...and has it not been yet? ON.GAMEFRAME comes once for each frame that the engine counts,
+--- however many updates that one has: not as a screen has just faded in.
+--- @param ord table
+--- @param now integer
+--- @return boolean
+local function isToCome(ord, now)
+    return ord.inEnding ~= ending.count and not ord.batching and hasCome(ord)
+        and (ord.name ~= "GAMEFRAME" or isCounted(now))
+end
+
+--- Our heads or tails of the events that are in this pass, or of one of them.
+--- @param phase integer
+--- @param only table?
+local function runOurs(phase, only)
+    local list, i = ending.lists[phase], 1
+    while i <= #list do
+        local e = list[i]
+        local ord = e.ord
+        if ord.inEnding == ending.count and not e.cleared and (only == nil or only == ord) then
+            local ret = runInPass(ord, e)
+            if phase == 1 and ret == false and TAKEN_BACK[ord.name] then
+                ord.takenBack = true
+            end
+        end
+        i = i + 1
+    end
+end
+
+--- This event is in the pass from here on.
+--- @param ord table
+--- @param now integer
+local function comeIn(ord, now)
+    beginPass(ord, now)
+    ord.inEnding, ord.takenBack, ord.batching = ending.count, false, true
+    ending.begun[#ending.begun + 1] = ord
+    if ord.onBatch ~= nil then
+        pcall(ord.onBatch)
+    end
+end
+
+--- The mods' callbacks in that pass, in the order in which they were registered. (`each`:
+--- nothing but ON.FRAME and GAMEFRAME can come. `unseen`: the engine says that the first one
+--- has come, and we can't tell.)
+local function runTheirs(first, now, each, unseen)
+    local count, all = ending.count, ending.all
+    local list, i, ran = ending.lists[2], 1, 0
+    while i <= #list and ran < ORDER_PASS_MAX do
+        local e = list[i]
+        local ord = e.ord
+        if not e.cleared then
+            local comes = false
+            if unseen and ord == first then
+                comes = not ord.takenBack
+            elseif ord.eachFrame or not each then
+                if isToCome(ord, now) then -- since the pass began: one of them has let the world go on
+                    comeIn(ord, now)
+                    runOurs(1, ord)
+                end
+                comes = ord.inEnding == count and not ord.takenBack and hasCome(ord)
+            end
+            if comes then
+                ran = ran + 1
+                runInPass(ord, e)
+            end
+        end
+        i = i + 1
+    end
+    for k = 1, #all do -- ...or the last of them has: too late for any of theirs then, as alone
+        if (all[k].eachFrame or not each) and isToCome(all[k], now) then
+            comeIn(all[k], now)
+            runOurs(1, all[k])
+        end
+    end
+end
+
+--- @param why string
+--- @param ord table
+local function sayUnseen(why, ord)
+    local st = ending.state
+    if ending.known and st ~= nil then
+        sayEnding("the engine has ON.%s%s (screen=%s>%s last=%s loading=%s>%s time=%s>%s pause=%s)",
+            ord.name, why, tostring(ending.screen), tostring(st.screen), tostring(st.screen_last),
+            tostring(ending.loading), tostring(st.loading), tostring(ending.time),
+            tostring(st.time_level), tostring(st.pause))
+    end
+end
+
+--- What comes at the end of an update, in order (see above).
+--- @param first table? # the event that the engine has reached, if it is one of these
+--- @param now integer
+local function together(first, now)
+    checkEnding()
+    ending.count = ending.count + 1
+    local st, all = ending.state, ending.all
+    -- (as long as a screen goes on, nothing but these two comes)
+    local each = ending.known and st.screen == ending.screen and st.loading == ending.loading
+    ending.floorBegins = ending.known and not each and floorBegins(st)
+    local unseen = first ~= nil and not isToCome(first, now)
+    if unseen then
+        sayUnseen(", and we have not seen it come", first)
+    end
+    for i = 1, #all do
+        local ord = all[i]
+        if ord == first or (ord.eachFrame or not each) and isToCome(ord, now) then
+            comeIn(ord, now)
+        end
+    end
+    local atOnce = #ending.begun -- (the engine may have come past those that come later)
+    runOurs(1)
+    runTheirs(first, now, each, unseen) -- (also if one of ours has just left the run)
+    runOurs(3)
+    for i = 1, #ending.begun do
+        ending.begun[i].sure = i <= atOnce and hasCome(ending.begun[i])
+    end
+end
+
+--- Run what comes at the end of an update, and then a restart and the way out, if they have
+--- come: in this order, and also if one of the callbacks has just brought them about. The
+--- engine tells of that only those that it has not come past yet, and which of them those are
+--- is not the same on every machine.
+--- @param first table? # the event that the engine has reached
+--- @param now integer
+--- @param replays boolean? # as `ending.replays`
+--- @return boolean? # false: that is a restart or a load, and one of those that ran before has called it off
+local function runTogether(first, now, replays)
+    ending.frame, ending.counted, ending.closed, ending.begins = now, now, false, false
+    ending.running, ending.walks = true, ending.walks + 1
+    local ok, st = pcall(get_local_state)
+    ending.state = ok and st or nil
+    ending.known = ending.known and ending.state ~= nil
+    ending.replays = replays == true
+    if ending.had and ending.known then
+        first = nil -- the engine goes by what there was before the replay came to the end of that update
+    end
+    local restartIs, loadIs = nil, nil -- as the engine has it when it comes here
+    if ending.state ~= nil then
+        restartIs, loadIs = wayOut(st)
+    end
+    local okBefore, restarted, loaded = pcall(wayOutAtFirst, ending.state)
+    local joins = first ~= nil and first.comes ~= nil
+        and (first.name ~= "LOADING" or okBefore and loaded == FADED_IN)
+    local okPass, err = pcall(together, joins and first or nil, now)
+    ending.running, ending.walks, ending.floorBegins = false, ending.walks - 1, false
+    for i = 1, #ending.begun do
+        local ord = ending.begun[i]
+        ord.batching = false
+        compactOrder(ord)
+    end
+    compactEnding()
+    if not okPass then
+        sayEnding("*** the end of an update has failed: %s", tostring(err))
+    end
+    if not okBefore then
+        return
+    end
+    -- (Also if one of ours has just ended the run on this game: alone the engine tells only those of
+    -- them that it has not come past yet.)
+    local resets, loads, known = ending.named.RESET, ending.named.LOADING, ending.known
+    local restarts, loading = wayOut(st)
+    if restarts and (not restarted or known and not ending.restarts) and resets ~= nil and not resets.batching then
+        beginPass(resets, now)
+        runPass(resets)
+        restarts, loading = wayOut(st)
+    end
+    if (loading == 1 or loading == 2) and (loading ~= loaded or known and loading ~= ending.loading)
+        and loads ~= nil and not loads.batching then
+        beginPass(loads, now)
+        runPass(loads)
+        loading = st.loading
+    end
+    if first == resets then
+        return restarts == restartIs
+    end
+    return first ~= loads or loading == loadIs
 end
 
 --- An entry's own turn in the pass: count it, and hand the engine what it returned
@@ -1205,9 +1992,41 @@ local function orderedDispatch(entry, ...)
         return
     end
     local ord = entry.ord
-    if not batchMode(ord) then
-        -- alone, or no hosted callback for this event: this one, at the engine's own
-        -- turn, exactly as it always ran
+    if ord.around ~= nil then
+        ord.around()
+    end
+    if (REPLAY_PASSES[ord.name] or ord.ending and ending.known and inRoom()) and replaying() then
+        return -- the replay runs it, at the replayed frame's turn
+    end
+    if ord.batching then
+        return turnOf(ord, entry)
+    end
+    local now = nil
+    if entry.donePass == ord.pass and not ord.closed then
+        now = enginePassFrame()
+        if ord.frame == now then
+            return turnOf(ord, entry) -- it has run, even if one of ours has left the run since
+        end
+    end
+    local room = ord.ending and inRoom()
+    if room and not ending.running then
+        now = now or enginePassFrame()
+        if ending.closed or ending.frame ~= now then
+            -- the first that the engine has reached at the end of this update
+            local stillSo = runTogether(ord, now)
+            if entry.donePass == ord.pass and ord.frame == now then
+                return turnOf(ord, entry)
+            elseif stillSo == false then
+                return -- there is nothing to hear any more, and the engine tells nobody else either
+            end
+        end
+        if ending.had and ending.known then
+            return -- ...and this too, or nothing of the kind has come
+        end
+    end
+    if not room and not batchMode(ord) then
+        -- alone, or the only one for this event: this one, at the engine's own turn,
+        -- exactly as it always ran
         if not entry.mod then
             return entry.run(...)
         end
@@ -1221,13 +2040,15 @@ local function orderedDispatch(entry, ...)
         end
         return ret
     end
-    if not ord.batching then
-        local now = enginePassFrame()
-        if ord.frame ~= now or ord.closed or (ord.complete and entry.turnPass == ord.pass) then
-            -- the first of this pass the engine reached: run them all, in order
-            beginPass(ord, now)
-            runPass(ord, ...)
+    now = now or enginePassFrame()
+    if ord.frame ~= now or ord.closed or (ord.complete and entry.turnPass == ord.pass) then
+        -- the first of this pass the engine reached: run them all, in order
+        if room and ord.comes ~= nil and (ord.name ~= "LOADING" or ending.state ~= nil
+            and ending.state.loading == FADED_IN) then
+            sayUnseen(" after the others", ord)
         end
+        beginPass(ord, now)
+        runPass(ord, ...)
     end
     return turnOf(ord, entry)
 end
@@ -1255,6 +2076,9 @@ local function ownOrdered(event, name, fn, phase)
     }
     -- listed before the engine has it: a pass it starts must find it there
     ord.entries[#ord.entries + 1] = entry
+    if ord.comes ~= nil then
+        ending.lists[phase][#ending.lists[phase] + 1] = entry
+    end
     entry.engineId = set_callback(function(...)
         return orderedDispatch(entry, ...)
     end, event)
@@ -1262,8 +2086,10 @@ local function ownOrdered(event, name, fn, phase)
 end
 
 --- Register one of ours that must run before every hosted callback of `event` in a
---- room (see "the order hosted callbacks run in"). Alone, or with no hosted callback
---- for the event, it is an ordinary callback at the engine's own turn.
+--- room (see "the order hosted callbacks run in"). Out of one it is an ordinary
+--- callback at the engine's own turn, unless there are only ours for the event: those
+--- always run in the order in which they were registered. One for RESET or LOADING that
+--- returns false keeps the mods from hearing of it.
 --- @param event any # an ON value
 --- @param name string # for the log
 --- @param fn function
@@ -1281,11 +2107,226 @@ function module.tail(event, name, fn)
     return ownOrdered(event, name, fn, 3)
 end
 
+-- The hosted mods' count of frames goes on as each update ends, before their callbacks for
+-- ON.POST_UPDATE: the engine's own does so in the update itself. At ON.GAMEFRAME alone it stood wherever
+-- that does not come although the run's time goes on, such as where the engine counts one frame for two
+-- updates (dev139). Registered here, before any other head of ours: what a rollback keeps after an update
+-- has it as it is by then.
+do
+    local on = rawget(_G, "ON")
+    if type(on) == "table" and on.POST_UPDATE ~= nil then
+        module.head(on.POST_UPDATE, "determinism:clock", function()
+            if clock ~= nil then
+                clock.goesOn()
+            end
+        end)
+    end
+end
+
+-- ------------------------------------------------------------------ across a load (dev103)
+--
+-- A hosted callback the mod cleared, or registered, in a stretch a rollback goes back
+-- over must be listed again, or not, as it was at the save (modHost.lua, "hosted
+-- registrations across a load", keeps the engine's side). An entry cleared stays in
+-- hostedEntries until the engine has its registration cleared for good.
+
+--- The hosted entries listed now, by engine id: what a save keeps.
+--- @return table<integer, boolean>
+function module.orderedCapture()
+    if listedAt ~= listedVersion then
+        local set = {}
+        for id, e in next, hostedEntries do
+            if not e.cleared then
+                set[id] = true
+            end
+        end
+        listedSet, listedAt = set, listedVersion
+    end
+    return listedSet
+end
+
+--- After a load: the entries its save had listed, listed again, in the order they were
+--- registered; every other cleared. Each event's list is made anew rather than changed
+--- under a pass that may be walking it (a replay runs inside a POST_UPDATE pass), and a
+--- pass reads its list afresh at each phase.
+--- @param set table<integer, boolean>
+function module.orderedRestore(set)
+    if type(set) ~= "table" then
+        return
+    end
+    local back = {}
+    local ids = {}
+    for id in next, hostedEntries do
+        ids[#ids + 1] = id
+    end
+    table.sort(ids)
+    for _, id in ipairs(ids) do
+        local e = hostedEntries[id]
+        local should = set[id] == true
+        if should and e.cleared then
+            back[#back + 1] = e
+        elseif not should and not e.cleared then
+            forgetOrdered(e)
+        end
+    end
+    if #back == 0 then
+        return
+    end
+    local touched, ords = {}, {}
+    for _, e in ipairs(back) do
+        local ord = e.ord
+        if touched[ord] == nil then
+            -- the event's live entries before any comes back (a cleared one may still
+            -- be in its list, not yet compacted)
+            local list = {}
+            for _, x in ipairs(ord.entries) do
+                if not x.cleared then
+                    list[#list + 1] = x
+                end
+            end
+            touched[ord] = list
+            ords[#ords + 1] = ord
+        end
+    end
+    for _, e in ipairs(back) do
+        e.cleared = false
+        local ord = e.ord
+        ord.mods = ord.mods + 1
+        ord.active = e.isActive
+        orderById[e.engineId] = e
+        local list = touched[ord]
+        list[#list + 1] = e
+    end
+    for _, ord in ipairs(ords) do
+        local list = touched[ord]
+        table.sort(list, function(a, b) return a.seq < b.seq end)
+        ord.entries = list
+        ord.dirty = false
+    end
+    relistEnding()
+    listedVersion = listedVersion + 1
+end
+
+--- The engine's registration of this entry is cleared for good: no load lists it again.
+--- @param id integer
+function module.dropOrdered(id)
+    hostedEntries[id] = nil
+end
+
+--- A replay's pass of ON.POST_UPDATE: every live entry, ours and the mods', heads first and tails
+--- last, as a room's pass runs them. The replay runs inside of such a pass, so this leaves that
+--- one's own bookkeeping alone: what each entry handed back, and who has had their turn. One that
+--- somebody has held has none.
+local function replayPostUpdate()
+    local on = rawget(_G, "ON")
+    local ord = type(on) == "table" and order[rawget(on, "POST_UPDATE")] or nil
+    if ord == nil or ending.blocked then
+        return
+    end
+    local ran, wasBatching = 0, ord.batching
+    ord.batching = true -- the list is not compacted under the walk
+    for phase = 1, 3 do
+        local list, i = ord.entries, 1
+        while i <= #list and ran < ORDER_PASS_MAX do
+            local e = list[i]
+            if e.phase == phase and not e.cleared then
+                ran = ran + 1
+                local ok, err, trace = runOrderedEntry(e)
+                if not ok and e.mod then
+                    noteOrderedError(e, err, trace)
+                end
+            end
+            i = i + 1
+        end
+    end
+    ord.batching = wasBatching
+    compactOrder(ord)
+end
+
+--- What a replay runs itself for an update that it has just played (see REPLAY_PASSES): the pass of
+--- ON.POST_UPDATE, or what comes at the end of that update, in the same order as in every other. The
+--- engine has been through that already, inside of the update and before the replay had seen to what
+--- comes before it. All of it was let go, unless we can't tell what has come.
+--- @param name string # "POST_UPDATE" or "GAMEFRAME"
+function module.replayPass(name)
+    if name == "POST_UPDATE" then
+        replayPostUpdate()
+    elseif name == "GAMEFRAME" and not ending.running then
+        runTogether(nil, enginePassFrame(), true)
+        ending.begun = {} -- (the engine does not ask for any of it again)
+    end
+end
+
+--- ...and the mods' timers have run as well. This is where the engine notes what it compares with
+--- the next time. (Its own update is still to come after the last one: it is looked at again then.)
+function module.replayed()
+    ending.had, ending.closed, ending.updated = true, true, true
+    look()
+    ending.updated = true
+end
+
+--- What the engine compares with at the end of an update is in its saves, and a load brings it back.
+--- So a rollback keeps ours as well (rollback.lua). Each save is made before that end. (All of it is
+--- kept, as the engine does, though not all of it can make a difference: a save is made on a floor
+--- with nothing loading.)
+local NOTED = { "known", "screen", "loading", "time", "restarts", "frames", "counted", "had", "played", "stands" }
+
+--- @return table
+function module.notedCapture()
+    local noted = {}
+    for _, what in ipairs(NOTED) do
+        noted[what] = ending[what]
+    end
+    return noted
+end
+
+--- (The load has taken the engine's count of frames back as well. The pass that it is made in is
+--- still the same one, and the engine has yet to give the others in it their turns.)
+--- @param noted table?
+function module.notedRestore(noted)
+    if type(noted) ~= "table" then
+        return
+    end
+    for _, what in ipairs(NOTED) do
+        ending[what] = noted[what]
+    end
+    for _, ord in next, order do
+        if ord.batching then
+            ord.frame = enginePassFrame()
+        end
+    end
+end
+
+--- One of ours that looks first, in a room, if it seems that a screen has been loaded. (A load of
+--- ours goes on, whoever has called it off: eventSync's carryOn.)
+--- @param fn fun(state: StateMemory)
+function module.beforeLoaded(fn)
+    ending.before = fn
+end
+
 --- Is this event one whose hosted callbacks are ordered in a room?
 --- @param event any
 --- @return boolean
 function module.isOrdered(event)
     return ORDER_KIND[event] ~= nil
+end
+
+--- Inside a pass of a "stop" event, has one of its callbacks returned true -- so the
+--- engine stops at that one's turn and goes no further (a screen load refused)? Only a
+--- batch can say: alone, the engine stops at the first true and runs nothing after it.
+--- @param event any
+--- @return boolean
+function module.passStopped(event)
+    local ord = order[event]
+    return ord ~= nil and ord.batching == true and ord.stopper ~= nil
+end
+
+--- Are the callbacks for this event being run in order right now? Then nothing of the engine's comes between our heads and our tails.
+--- @param event any
+--- @return boolean
+function module.inPass(event)
+    local ord = order[event]
+    return ord ~= nil and ord.batching == true
 end
 
 --- Called by inputSync as the gate engages a floor: one more look, then the whole
@@ -1554,8 +2595,11 @@ local probeInstalled = false
 --- @return DeterminismControl
 function module.install(env, opts)
     opts = opts or {}
-    local clock = module.newClock()
-    local gen = module.newGenerator(module.floorBase())
+    local keepsTime = clock == nil -- (the first of them does for all)
+    clock = clock or module.newClock()
+    -- (a room compares the names of the mods' folders, so this is the same on every machine)
+    local gen = module.newGenerator(module.floorBase(),
+        opts.packDir ~= nil and textHash(tostring(opts.packDir)) or nil)
     local matched = {}
     local runPlan = false
     local lastRunSeed = nil
@@ -1613,12 +2657,33 @@ function module.install(env, opts)
         return module.floorBase()
     end
 
+    --- The same basis for one callback of the mod's: with where in the mod it was written,
+    --- and for which event. Those anchored at the same moment would all begin with the very
+    --- same streams, and did until dev137: `prng:random_chance(10)` in two of them was one
+    --- roll, so all that a floor could have came together or not at all. By nothing else.
+    --- Neither its turn nor how many there are is the same for a game that came into the
+    --- run later (see env.set_callback).
+    --- @param base fun(): integer
+    --- @param own any # the mod's own function
+    --- @param event integer
+    --- @return fun(): integer
+    local function placed(base, own, event)
+        local place = textHash(placeOf(own) .. " " .. tostring(ORDER_NAME[event]))
+        return function()
+            return base() ~ place
+        end
+    end
+
     --- Which basis ON.LOADING anchors on. It is ALWAYS anchored. Only the basis
     --- differs: a run-plan mod needs the run-scoped one, because during a
     --- synchronized restart the machines demonstrably disagree on world/level/theme
     --- and quest_flags at ON.LOADING — the host's engine is mid-reset while a peer
     --- is only being warped — at exactly the moment such a mod lays out its run.
     local function loadBase()
+        local seed = isActive() and freshLoadSeed() or nil
+        if seed ~= nil then
+            return seed
+        end
         if runPlan then
             return module.runBase()
         end
@@ -1873,9 +2938,11 @@ function module.install(env, opts)
     --- nothing after it can tell. In a room only: alone, the mod's rolls carry on
     --- from the engine's streams exactly as they always did.
     --- @param cb function
+    --- @param own any # the mod's own function in it
+    --- @param event integer
     --- @return function
-    local function levelAnchored(cb)
-        local anchored = module.anchor(cb, floorBase)
+    local function levelAnchored(cb, own, event)
+        local anchored = module.anchor(cb, placed(floorBase, own, event))
         return wraps(function(...)
             if not isActive() then
                 return cb(...)
@@ -1898,10 +2965,13 @@ function module.install(env, opts)
     --- @param id any  # the event
     --- @return any # the engine's callback id
     local function registerOrdered(run, cb, id)
+        if ORDER_KIND[id] == nil then
+            return hostSetCallback(run, id)
+        end
         local ord = orderOf(id)
         orderSeq = orderSeq + 1
         local entry = {
-            ord = ord, seq = orderSeq, phase = 2, run = run, own = cb, env = env,
+            ord = ord, seq = orderSeq, phase = 2, run = run, own = cb, env = env, generator = gen,
             mod = true, isActive = isActive, where = whereDefined(cb), cleared = false,
         }
         local engineId = hostSetCallback(wraps(function(...)
@@ -1912,7 +2982,15 @@ function module.install(env, opts)
             ord.entries[#ord.entries + 1] = entry
             ord.mods = ord.mods + 1
             ord.active = isActive
+            if ord.ending then
+                ending.inRoom = isActive
+            end
+            if ord.comes ~= nil then
+                ending.lists[2][#ending.lists[2] + 1] = entry
+            end
             orderById[engineId] = entry
+            hostedEntries[engineId] = entry
+            listedVersion = listedVersion + 1
         end
         return engineId
     end
@@ -1934,8 +3012,7 @@ function module.install(env, opts)
     --- other frame is untouched, including the engine's own pauses, which the mod
     --- sees and handles itself.
     ---
-    --- ON.GAMEFRAME too, since dev78, and with it every ON.FRAME callback, which is
-    --- moved to GAMEFRAME below. GAMEFRAME was thought to pause with the simulation;
+    --- ON.GAMEFRAME too, since dev78. It was thought to pause with the simulation;
     --- room VOYY's profile says otherwise. Over ten seconds of 4-2 the host's own
     --- POST_UPDATE callback ran 563 times -- once per simulated frame, the lockstep
     --- clock advanced 563 -- and its GAMEFRAME profiler 600: the engine's frame
@@ -1954,6 +3031,23 @@ function module.install(env, opts)
             if heldFrame() then
                 stats.heldSkips = stats.heldSkips + 1
                 return
+            end
+            return cb(...)
+        end, cb)
+    end
+
+    --- One for ON.FRAME. The first of a floor comes at the end of the update in which that one was
+    --- loaded, along with ON.LEVEL, and a mod decorates a floor in either. So there it gets the
+    --- same water and the same streams as one for ON.LEVEL (dev138: until then it was run at
+    --- GAMEFRAME, and that comes on other screens too, and not on a floor's first frame).
+    --- @param cb function
+    --- @param own any # the mod's own function in it
+    --- @return function
+    local function firstAnchored(cb, own)
+        local first = levelAnchored(liquidWindowed(cb), own, ON.FRAME)
+        return wraps(function(...)
+            if ending.floorBegins then
+                return first(...)
             end
             return cb(...)
         end, cb)
@@ -1982,11 +3076,8 @@ function module.install(env, opts)
             return hostSetCallback(cb, id)
         end
         local own = cb -- the mod's own function, before anything of ours is around it
-        if id == ON.FRAME then
-            -- moved to GAMEFRAME, as it always has been; once per SIMULATED frame
-            -- there too (see simulatedOnly)
-            id = ON.GAMEFRAME
-            cb = simulatedOnly(cb)
+        if ON.FRAME ~= nil and id == ON.FRAME then
+            cb = simulatedOnly(firstAnchored(cb, own))
         elseif ON.GAMEFRAME ~= nil and id == ON.GAMEFRAME then
             -- fires on the frames the gate holds as well (see simulatedOnly)
             cb = simulatedOnly(cb)
@@ -1999,7 +3090,7 @@ function module.install(env, opts)
             -- a jetpack on the other. Layout is final at POST, so this cannot change
             -- the generated world.
             stats.anchored = stats.anchored + 1
-            cb = module.anchor(cb, floorBase)
+            cb = module.anchor(cb, placed(floorBase, own, id))
         elseif id == ON.PRE_LEVEL_GENERATION or id == ON.PRE_LOAD_LEVEL_FILES then
             -- Both fire once per floor, before the engine draws the layout, and a
             -- mod decides per-floor things here. Anchored only for a run-plan mod:
@@ -2010,7 +3101,7 @@ function module.install(env, opts)
             -- anchor would hand every room identical rolls.
             if runPlan then
                 stats.anchored = stats.anchored + 1
-                cb = module.anchor(cb, floorBase)
+                cb = module.anchor(cb, placed(floorBase, own, id))
             end
         elseif id == ON.LOADING then
             -- ON.LOADING fires BEFORE the engine seeds the prng from the level seed,
@@ -2019,23 +3110,25 @@ function module.install(env, opts)
             -- in this callback, so the two machines built different runs from the
             -- same seed: identical level seed, different tiles, enemies and areas.
             stats.anchored = stats.anchored + 1
-            cb = module.anchor(cb, loadBase)
+            cb = module.anchor(cb, placed(loadBase, own, id))
         elseif ON.LEVEL ~= nil and id == ON.LEVEL then
             -- whatever the mod decides at ON.LEVEL from the water, it decides from
             -- the same water on every machine (see liquidSnap), and whatever it draws
             -- there stays there (see levelAnchored)
-            cb = levelAnchored(liquidWindowed(cb))
+            cb = levelAnchored(liquidWindowed(cb), own, id)
         elseif (ON.PRE_UPDATE ~= nil and id == ON.PRE_UPDATE)
             or (ON.POST_UPDATE ~= nil and id == ON.POST_UPDATE) then
             -- once per SIMULATED frame, like GAMEFRAME above (see simulatedOnly)
             cb = simulatedOnly(cb)
+        elseif ON.GUIFRAME ~= nil and id == ON.GUIFRAME then
+            cb = wraps(function(...)
+                look() -- before this one changes something (see AROUND)
+                return own(...)
+            end, own)
         end
-        if ORDER_KIND[id] ~= nil then
-            -- in a room every machine runs the mod's callbacks for this event in the
-            -- order it registered them (see "the order hosted callbacks run in")
-            return registerOrdered(cb, own, id)
-        end
-        return hostSetCallback(cb, id)
+        -- in a room every machine runs the mod's callbacks for one of the ordered events in
+        -- the order it registered them (see "the order hosted callbacks run in")
+        return registerOrdered(cb, own, id)
     end
 
     -- The sandbox's clear_callback, chained the same way: the host's ownership guard
@@ -2079,16 +3172,57 @@ function module.install(env, opts)
         lastRunSeed = first
     end
 
+    --- Dice of their own for what the mod rolls at one moment of a load: as a screen is left
+    --- (ON.LOADING, twice), right before the next one is loaded (ON.PRE_LOAD_SCREEN, 4), and once
+    --- that is there (ON.LOADING, with ON.LEVEL, START, TRANSITION and the others that come along
+    --- with it: they are one pass). The run's time stands all the while, and between two floors as
+    --- well. Until dev137 a mod rolled the same again and again there: the boss that it picked at
+    --- ON.START was the area that it had picked at ON.LOADING.
+    ---   On the way to a run's first floor beginFreshLoad sets them once more. And as a later one
+    --- is loaded again, that time is not the same on every game, nor need the screen be: see
+    --- EventSync.loadAgainSeed.
+    ---   Nor is it on the way to a transition and out of it, if one game's party was through the door
+    --- some frames before the others'. Until dev138 that game came to something else there. So these
+    --- go by the number of the screen that the gate counts, which each load finds another one of, and
+    --- every game the same (dev139). A floor that is there goes by the time: it has been put right
+    --- by then (EventSync, tbar.timeIs), and who comes into the run on it has had other screens.
+    --- @param moment integer
+    local function rollsAnew(moment)
+        local sync, gate = rawget(_G, "EventSync"), rawget(_G, "InputSync")
+        local screen, base = get_local_state().screen or 0, nil
+        if moment ~= FADED_IN and sync ~= nil and sync.loadAgainSeed ~= nil then
+            base = sync.loadAgainSeed()
+            screen = base == nil and screen or 0
+        end
+        if base == nil then
+            local at = clock.rawSimFrame()
+            if gate ~= nil and gate.position ~= nil and (moment ~= FADED_IN or screen == SCREEN.TRANSITION) then
+                at = (gate.position())
+            end
+            base = module.floorBase() ~ (at * 2654435761)
+        end
+        gen.randomseed(base ~ 0x4C4F4144 ~ ((screen * 8 + moment) << 40))
+    end
+
     local function onLoading()
-        clock.invalidate()
+        clock.sample()
         if not isActive() then
             return
         end
         checkNewRun()
+        rollsAnew(get_local_state().loading or 0)
+    end
+
+    local function onLoadScreen()
+        clock.sample()
+        if isActive() then
+            rollsAnew(4)
+        end
     end
 
     local function onFloor()
-        clock.invalidate()
+        clock.sample()
+        clock.goOn()
         if not isActive() then
             return -- solo: leave the mod's own randomness alone
         end
@@ -2099,8 +3233,13 @@ function module.install(env, opts)
     end
 
     local function onFrame()
-        clock.tickLocal()
-        clock.invalidate()
+        if keepsTime then
+            clock.tickLocal()
+        end
+        if not isActive() then
+            clock.goOn() -- (that run is over, and we never got to its floor)
+        end
+        clock.sample()
         -- Re-anchor every SIMULATED frame. Seeding once per floor only aligns the
         -- start: any draw taken off the simulated path — a render callback, a frame
         -- rendered during a lockstep stall or while a mod holds its own pause —
@@ -2173,7 +3312,7 @@ function module.install(env, opts)
     module.head(ON.GAMEFRAME, "determinism:onFrame", onFrame)
     module.head(ON.PRE_UPDATE, "determinism:reseed", reseedFor(0x50524555))
     module.head(ON.POST_UPDATE, "determinism:reseed", reseedFor(0x504F5355))
-    module.head(ON.PRE_LOAD_SCREEN, "determinism:clock", clock.invalidate)
+    module.head(ON.PRE_LOAD_SCREEN, "determinism:onLoadScreen", onLoadScreen)
     module.head(ON.POST_LEVEL_GENERATION, "determinism:snapshotLiquid", snapshotLiquid)
 
     -- The water probe (measurement only, see above): once, however many mods are
@@ -2196,6 +3335,9 @@ function module.install(env, opts)
         floorBase = module.floorBase,
         simFrame = clock.frame,
         stats = function() return stats end,
+        --- The clock a rollback keeps and puts back (see newClock's `state`).
+        clockState = function() return clock.state() end,
+        setClockState = function(s) clock.setState(s) end,
         --- Adapters are matched AFTER the mod's chunk has run: the globals they look
         --- for cannot exist before it. The host calls this.
         detectAdapters = function()
@@ -2216,13 +3358,14 @@ function module.install(env, opts)
             return matched
         end,
         matched = function() return matched end,
-        --- This mod's run state for a player folded back into the run (see "a hosted
+        --- This mod's run state for a game that comes into the run (see "a hosted
         --- mod's run state"): an adapter's, as one string, or nil and why not.
-        captureRun = function()
-            return module.captureRunFor(env, matched)
+        --- `partly`: what there is of it will do.
+        captureRun = function(partly)
+            return module.captureRunFor(env, matched, partly)
         end,
-        --- ...put into a returning player's mod, at the head and the tail of the
-        --- fold-in floor's load.
+        --- ...put into that game's mod, at the head and the tail of its load of
+        --- that floor.
         applyRun = function(blob)
             return module.applyRunFor(env, matched, blob)
         end,
@@ -2238,7 +3381,7 @@ end
 
 -- ---------------------------------------------------------- a hosted mod's run state
 --
--- A player folded back into a run under way rebuilds the party's next floor from the
+-- A game that comes into a run under way builds the party's next floor from the
 -- host's snapshot of the ENGINE's state (eventSync's captureStateSync). A content mod
 -- keeps the run's history in its own memory as well, and a game that rejoins mid-run
 -- has none of it: room QZUX's returning player warped in from the camp, where
@@ -2247,10 +3390,10 @@ end
 -- different 1-4 from the same seed.
 --
 -- So an adapter that knows where a mod keeps its run can hand it over: the world host
--- that folds the player in takes it at the end of its own PRE_LOAD_SCREEN for that
--- floor, once the mod's load callbacks have read the transition screen it is leaving,
--- and the returning player's machine puts it in at the head of its own load and again
--- at its tail (eventSync, "bringing a player back"). Nobody else's mod is touched.
+-- takes it at the end of its own PRE_LOAD_SCREEN for that floor, once the mod's load
+-- callbacks have read the transition screen it is leaving, and the game that comes in
+-- puts it in at the head of its own load and again at its tail (src/joins.lua for a
+-- player, src/serverReturn.lua for the simulation server). Nobody else's mod is touched.
 --
 -- Only plain data travels: numbers, strings, booleans and tables of them. Functions,
 -- userdata and threads stay where they are, and so does anything an adapter names as
@@ -2611,13 +3754,17 @@ module.definedIn = definedIn
 
 --- This mod's run state, from the first matched adapter that keeps one: the adapter's
 --- name and the encoded state, as one string. nil and why not otherwise.
+---
+--- `partly` (dev126) is for a game whose floor is compared with everyone else's before it
+--- counts for anything: what an adapter cannot find then stays behind, and is named.
 --- @param env table
 --- @param matched table[]
---- @return string? blob, string|table info
-function module.captureRunFor(env, matched)
+--- @param partly boolean?
+--- @return string? blob, string|table info, string[]? lacking
+function module.captureRunFor(env, matched, partly)
     for _, adapter in ipairs(matched or {}) do
         if type(adapter.captureRun) == "function" then
-            local ok, data, why = pcall(adapter.captureRun, env)
+            local ok, data, why = pcall(adapter.captureRun, env, partly == true)
             if not ok then
                 return nil, "its run state could not be read: " .. safeText(data)
             end
@@ -2627,6 +3774,9 @@ function module.captureRunFor(env, matched)
             local text, info = module.encodeRun(data, RUN_STATE_MAX, adapter.runSkipKeys)
             if text == nil then
                 return nil, info
+            end
+            if partly == true then
+                return tostring(adapter.name) .. ";" .. text, info, type(why) == "table" and why or nil
             end
             return tostring(adapter.name) .. ";" .. text, info
         end
@@ -2763,7 +3913,7 @@ module.register({
 --- The HD mod keeps its own run plan — which level each "feeling" loads on, whether
 --- the worm has been visited — and rebuilds it when POSTTILE_STARTBOOL is false. The
 --- only thing that clears that flag is its own ON.RESET, which a warped peer never
---- receives.
+--- received until dev136.
 module.register({
     name = "posttile-start",
     detect = function(env)
@@ -2954,6 +4104,12 @@ end
 --- them, and a peer plays on the host's `savegame` fields -- so every machine makes
 --- the same decision. Matched on `worldlib` for the same reason the tutorial door
 --- adapter is: detection happens once, right after the mod's main chunk.
+---
+--- NO LONGER NEEDED since dev137, and left as it is. src/saveShare.lua (`prologueEnds`)
+--- ends the prologue for every mod, before this is asked, wherever it was: also at 0 and
+--- 1, and in each player's own save. This one then finds 4. What it did had two holes:
+--- it left 0 and 1 alone, and since dev133 a guest has their own save back after a run,
+--- so it reached the room's host only.
 module.register({
     name = "hd-prologue-exit",
     detect = function(env)
@@ -3037,7 +4193,9 @@ local SP25_RUN_VERSION = 2
 local sp25Games = setmetatable({}, { __mode = "k" }) -- sandbox -> its game, once found
 
 --- The file-scope locals 2.5's load callbacks set from the screen being left, by the
---- end of the file's path. Every one must be found, or the run is not handed over.
+--- end of the file's path. Every one must be found, or a returning player's run is not
+--- handed over. A later version may keep something otherwise (room FTXT's had no rapid-fire
+--- Qilin any more): the simulation server's way back does with what there is (dev126).
 local SP25_LOCALS = {
     { file = "/src/items/rayGun.lua", names = { "transitionRestoreBySlot" } },
     { file = "/src/items/qilinQuest.lua", names = { "questRockWasHeld", "rapidQilinStates",
@@ -3153,69 +4311,73 @@ end
 --- Where SP25_LOCALS live: "file:name" -> { fn, index, name } of an upvalue holding
 --- each, found from the value the file returned to `require` (2.5's item files return
 --- their initialize function, whose upvalues reach every local its callbacks use), or
---- from a hook's handler. nil and why when any is missing, or a name could mean two
---- different locals.
+--- from a hook's handler. And what is missing, or has a name that could mean two
+--- different locals, in words. nil where none can be read.
 --- @param env table
---- @return table<string, { fn: function, index: integer, name: string }>?, string?
+--- @return table<string, { fn: function, index: integer, name: string }>?, string[] missing
 local function sp25LocalSlots(env)
     local cached = sp25Locals[env]
     if cached ~= nil then
-        return cached
+        return cached, {}
     end
     local mh = rawget(_G, "ModHost")
     local dbg = rawget(_G, "debug")
     if type(mh) ~= "table" or type(mh.loadedModuleValue) ~= "function"
         or type(dbg) ~= "table" or type(dbg.upvalueid) ~= "function" then
-        return nil, "this build cannot read a file's own locals"
+        return nil, { "this build cannot read a file's own locals" }
     end
-    local slots = {}
+    local slots, missing = {}, {}
     for _, spec in ipairs(SP25_LOCALS) do
         local root
         if spec.hook ~= nil then
             root = sp25HookHandler(env, spec.hook)
             if root == nil then
-                return nil, "the hook " .. spec.hook .. " was not found"
+                missing[#missing + 1] = "the hook " .. spec.hook .. " was not found"
             end
         else
             local ok, value = pcall(mh.loadedModuleValue, env, spec.file)
-            if not ok or type(value) ~= "function" then
-                return nil, spec.file .. " was not loaded"
+            if ok and type(value) == "function" then
+                root = value
+            else
+                missing[#missing + 1] = spec.file .. " was not loaded"
             end
-            root = value
         end
-        local wanted, ids = {}, {}
-        for _, name in ipairs(spec.names) do
-            wanted[name] = true
-        end
-        local twice = nil
-        walkUpvalues({ root }, 3, function(fn, index, name)
-            if wanted[name] then
-                local okId, id = pcall(dbg.upvalueid, fn, index)
-                local key = spec.file .. ":" .. name
-                if not okId then
-                    twice = key
-                elseif ids[name] == nil then
-                    ids[name] = id
-                    slots[key] = { fn = fn, index = index, name = name }
-                elseif ids[name] ~= id then
-                    twice = key -- two locals of that name: which one is meant?
+        if root ~= nil then
+            local wanted, ids, twice = {}, {}, {}
+            for _, name in ipairs(spec.names) do
+                wanted[name] = true
+            end
+            walkUpvalues({ root }, 3, function(fn, index, name)
+                if wanted[name] then
+                    local okId, id = pcall(dbg.upvalueid, fn, index)
+                    if not okId then
+                        twice[name] = true
+                    elseif ids[name] == nil then
+                        ids[name] = id
+                        slots[spec.file .. ":" .. name] = { fn = fn, index = index, name = name }
+                    elseif ids[name] ~= id then
+                        twice[name] = true -- two locals of that name: which one is meant?
+                    end
                 end
-            end
-            return false
-        end, function(fn)
-            return definedIn(fn, spec.file)
-        end)
-        if twice ~= nil then
-            return nil, twice .. " is not one local"
-        end
-        for _, name in ipairs(spec.names) do
-            if slots[spec.file .. ":" .. name] == nil then
-                return nil, spec.file .. ":" .. name .. " was not found"
+                return false
+            end, function(fn)
+                return definedIn(fn, spec.file)
+            end)
+            for _, name in ipairs(spec.names) do
+                local key = spec.file .. ":" .. name
+                if twice[name] then
+                    slots[key] = nil
+                    missing[#missing + 1] = key .. " is not one local"
+                elseif slots[key] == nil then
+                    missing[#missing + 1] = key .. " was not found"
+                end
             end
         end
     end
-    sp25Locals[env] = slots
-    return slots
+    if #missing == 0 then
+        sp25Locals[env] = slots
+    end
+    return slots, missing
 end
 
 --- 2.5's run state and which of its worlds the run is in: what captureRun hands over
@@ -3242,8 +4404,9 @@ module.register({
     -- this machine's own: the entity hooks the Custom Entities library installed
     runSkipKeys = { _lib_callbacks = true },
     --- @param env table
-    --- @return table? data, string? why
-    captureRun = function(env)
+    --- @param partly boolean # what there is of its own locals will do
+    --- @return table? data, string|string[]|nil why # with data: what it goes without
+    captureRun = function(env, partly)
         local game = sp25Game(env)
         if game == nil then
             return nil, "its game was not found"
@@ -3256,9 +4419,9 @@ module.register({
         if slots == nil then
             return nil, "its custom item lists were not found"
         end
-        local locals, whyNot = sp25LocalSlots(env)
-        if locals == nil then
-            return nil, whyNot
+        local locals, missing = sp25LocalSlots(env)
+        if locals == nil or (#missing > 0 and not partly) then
+            return nil, missing[1]
         end
         local dbg = rawget(_G, "debug")
         local carry = {}
@@ -3282,7 +4445,8 @@ module.register({
             w = sp25World(game),
             ce = carry,
             ml = own,
-        }
+            part = #missing > 0 or nil, -- the other machine need not have, or miss, all of them
+        }, #missing > 0 and missing or nil
     end,
     --- What two machines in the same run hold alike: the run state and the world,
     --- not the items and values in the middle of being carried across a load.
@@ -3316,12 +4480,12 @@ module.register({
         if slots == nil then
             return false, "its custom item lists were not found"
         end
-        local locals, whyNot = sp25LocalSlots(env)
-        if locals == nil then
-            return false, whyNot
+        local locals, missing = sp25LocalSlots(env)
+        if locals == nil or (#missing > 0 and data.part ~= true) then
+            return false, missing[1]
         end
         for key in rawPairs(locals) do
-            if type(data.ml[key]) ~= "table" then
+            if type(data.ml[key]) ~= "table" and data.part ~= true then
                 return false, key .. " did not come with it"
             end
         end
@@ -3359,18 +4523,22 @@ module.register({
         end
         local own = 0
         for key, slot in rawPairs(locals) do
-            local set = dbg.setupvalue(slot.fn, slot.index, data.ml[key].v)
-            if set ~= slot.name then
-                return false, key .. " moved"
+            local value = data.ml[key]
+            if type(value) == "table" then
+                local set = dbg.setupvalue(slot.fn, slot.index, value.v)
+                if set ~= slot.name then
+                    return false, key .. " moved"
+                end
+                own = own + 1
             end
-            own = own + 1
         end
         local fields = 0
         for _ in next, gs do
             fields = fields + 1
         end
         return true, string.format("world %s, %d run values, %d carried custom item(s),"
-            .. " %d of its own", tostring(rawget(game, "sp25World")), fields, carried, own)
+            .. " %d of its own%s", tostring(rawget(game, "sp25World")), fields, carried, own,
+            #missing > 0 and string.format(" (%d more were not found)", #missing) or "")
     end,
 })
 

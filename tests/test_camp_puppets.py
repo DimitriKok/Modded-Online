@@ -382,3 +382,20 @@ def test_a_puppet_datagram_goes_to_its_own_handler_and_the_rest_as_before():
     rt.execute("onWorld({ slot = 1, d = { k = 'pp' } })")   # our own: never
     got = [rt.eval("got[%d]" % i) for i in range(1, int(rt.eval("#got")) + 1)]
     assert got == ["pp:2", "general:chk"]
+
+
+def test_a_late_world_packet_cannot_cross_a_restart_but_camp_still_works():
+    rt = lupa.LuaRuntime(unpack_returned_tuples=True)
+    rt.execute("""
+        module = { slot = 1, inputEpoch = 12 }
+        got = {}
+        function SafeCall(_, f, ...) return f(...) end
+        worldHandler = function(slot, d) got[#got + 1] = d.k end
+        worldKindHandlers = { pp = worldHandler }
+    """ + world_branch() + """
+        onWorld({slot=5, epoch=11, d={k='fix'}})
+        onWorld({slot=5, d={k='sv'}})
+        onWorld({slot=5, epoch=12, d={k='seed'}})
+        onWorld({slot=2, d={k='pp'}})
+        assert(table.concat(got, ",") == "seed,pp")
+    """)

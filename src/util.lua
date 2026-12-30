@@ -245,11 +245,40 @@ function PackDir()
     return packDir
 end
 
---- A path inside our own pack, in the forward-slash form io.open wants.
+--- Is this a build that was given out, a plain "2.0.0"? The versions of test builds have more ("2.0.0-dev133").
+--- @return boolean
+function IsRelease()
+    return type(meta) == "table" and tostring(meta.version):match("^%d+%.%d+%.%d+$") ~= nil
+end
+
+--- The files in our folder that switch something in a released build too. They put more into this player's log, or are a
+--- way out for their own screen. All the others (`mo_*.on`, `mo_*.off`) are for tests: they make faults on purpose, take a
+--- repair away from the whole room, or have this game play by other rules than the others. One player with such a
+--- file would spoil a room of strangers, so a released build finds none (PackPath).
+local SWITCHES = {
+    ["mo_host.on"] = true,           -- which mods are hosted. The pack writes it itself (src/packSetup.lua)
+    ["mo_server.on"] = true,         -- this game has no player and runs a room of its own (SERVER_MODE.md)
+    ["mo_trace.on"] = true,          -- marks for finding a crash
+    ["mo_dump.on"] = true,           -- every entity of each floor in the log
+    ["mo_log.off"] = true,           -- no log
+    ["mo_profile.off"] = true,       -- no times in the log
+    ["mo_notextures.on"] = true,     -- none of the mod's own textures
+    ["mo_nolights.on"] = true,       -- back layers without our light
+    ["mo_nojournalpages.on"] = true, -- with `restore` in it: the journal's own pages, and none of a mod's
+    ["mo_nomenuhook.on"] = true,     -- the game's own ONLINE stays as it is
+    ["mo_novanillaui.on"] = true,    -- our menu in a look of its own
+}
+
+--- A path inside our own pack, in the forward-slash form io.open wants. Every file of ours is found through here, so
+--- this is also where the switches for tests end in a released build.
 --- @param rest string # e.g. "config.json"
 --- @return string
 function PackPath(rest)
     local name = PackDir()
+    local switch = rest:gsub("%.txt$", "") -- (Windows adds that to a new file, and does not show it)
+    if (switch:match("^mo_[^/]*%.on$") or switch:match("^mo_[^/]*%.off$")) and not SWITCHES[switch] and IsRelease() then
+        rest = "main.lua/" .. rest -- a file and no folder: there is never anything in it
+    end
     return (packRoot or ("Mods/Packs/" .. name)) .. "/" .. rest
 end
 

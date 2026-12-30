@@ -208,7 +208,9 @@ def floor_2_1(water_surfaces, active=True, level_seed=1234, with_mod=True):
     rt, control = install(active=active)
     if with_mod:
         rt.execute(MOD)
-    # generation, identical everywhere: the engine seeds and draws the layout
+    # generation, identical everywhere: the engine seeds and draws the layout. (Another
+    # floor is one of another run here: what the mod rolls at ON.LEVEL goes by that.)
+    rt.execute(f"seedFirst = seedFirst + {level_seed}")
     rt.execute(f"seed_prng({level_seed})")
     rt.execute("for _ = 1, 25 do prng:random_int(0, 9, PRNG_CLASS.PROCEDURAL_SPAWNS) end")
     rt.execute("fire(ON.POST_LEVEL_GENERATION)")

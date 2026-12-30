@@ -1,20 +1,16 @@
-"""Modded Online client bridge — play WITHOUT port forwarding (clients only).
+"""Modded Online client bridge: how a game reached a relay on the internet until 2.0.0-dev132.
 
-The game's scripting API sends UDP from throwaway sockets, so the server
-cannot push data back through your router unless you forward a port. This
-bridge fixes that with one persistent socket:
+It is not needed any more. The game has a socket of its own since then (src/netCore.lua,
+"transport"). It starts this by itself for a relay with an IPv6 address only, or if config.json has
+`"useBridge": true`, which is the way back should the new one fail somewhere.
 
     game  <-- localhost -->  bridge  <-- one outbound UDP flow -->  server
 
-Your router sees a normal outgoing connection and lets the replies back in,
-exactly like a web browser — no port forwarding, no VPN.
+The other way for a script to send takes a new socket for each datagram, and a router lets
+no answer to those back in. This has one that stays, so the router sees a normal outgoing
+connection.
 
-Usage (on each PLAYER's machine, not the server):
     py client_bridge.py <server_ip> [server_port]
-
-Then in the game's MODDED ONLINE window, enable "No port forwarding" mode
-(it makes the game talk to this bridge on localhost automatically).
-Leave this window open while you play.
 """
 
 import json
@@ -69,9 +65,13 @@ if server_ip is None:
     sys.exit(1)
 
 # one persistent socket to the server: its NAT mapping stays open as long as
-# traffic flows (the game heartbeats every 2 seconds). IPv6 server addresses
+# traffic flows (the game sends something twice a second). IPv6 server addresses
 # (CGNAT-friendly hosting) are supported transparently.
-info = socket.getaddrinfo(server_ip, server_port, type=socket.SOCK_DGRAM)[0]
+try:
+    info = socket.getaddrinfo(server_ip, server_port, type=socket.SOCK_DGRAM)[0]
+except (socket.gaierror, UnicodeError) as exc:
+    say(f"no address for {server_ip}: {exc}")  # (the game looks for this line)
+    sys.exit(1)
 server_addr = info[4]
 upstream = socket.socket(info[0], socket.SOCK_DGRAM)
 upstream.bind(("::" if info[0] == socket.AF_INET6 else "0.0.0.0", 0))

@@ -68,7 +68,8 @@ def input_lua():
     assert "local remoteHeldMs = {}" in INPUT_SYNC
     assert "local HELD_GRACE_MS = 3000" in INPUT_SYNC
     rt.execute(extract(INPUT_SYNC, "function module.stallDesyncRole()"))
-    rt.execute(extract(INPUT_SYNC, "local function onRemoteInputs(netSlot, data)")
+    rt.execute(extract(INPUT_SYNC, "function module.acceptInputs(netSlot, s, base, frames)")
+               + extract(INPUT_SYNC, "local function onRemoteInputs(netSlot, data)")
                + "onRemoteInputsG = onRemoteInputs" + NL)
     return rt
 
@@ -138,6 +139,7 @@ def test_the_flag_goes_on_the_wire_only_when_held():
     rt = lupa.LuaRuntime(unpack_returned_tuples=True)
     rt.execute("""
         sent = nil
+        module = {}
         Network = { slot = 1, sendState = function(d) sent = d end }
         inputBuf = { [1] = { [4] = { [0] = 5, [1] = 6 } } }
         seq = 4
@@ -156,21 +158,64 @@ def test_the_flag_goes_on_the_wire_only_when_held():
     assert int(rt.eval("sent.h")) == 1
 
 
+def test_a_game_that_heard_nothing_says_that_it_is_held():
+    """dev127: gone for a while between two floors, a screen behind when it is heard again,
+    and only has to play on. One that hears everybody and stays behind says nothing."""
+    rt = lupa.LuaRuntime(unpack_returned_tuples=True)
+    rt.execute("""
+        sent, now = nil, 10000
+        module = { rxMs = 9000 }
+        Network = { slot = 1, sendState = function(d) sent = d end, lateInputs = true }
+        inputBuf = { [1] = { [4] = { [0] = 5, [1] = 6 } } }
+        seq, myRecorded, REDUNDANCY, localHeld = 4, 1, 14, false
+        function get_ms() return now end
+    """)
+    rt.execute(extract(INPUT_SYNC, "local function sendRecentInputs()") + "sendG = sendRecentInputs" + NL)
+    held = lambda how: (rt.execute(how + "; sendG()"), rt.eval("sent.h"))[1]
+    assert held("") is None
+    assert held("now = 10001") == 1, "nothing for more than a second"
+    assert held("module.backMs, module.rxMs, now = 12000, 12000, 12000") == 1, "back just now"
+    assert held("module.rxMs, now = 12999, 12999") == 1
+    assert held("module.rxMs, now = 13000, 13000") is None
+    assert held("Network.lateInputs, now = nil, 20000") is None, "as it was, in a run without all this"
+    rt.execute("module.coverPlace = function() return 'place' end; module.COVER = { SEND = 120 }")
+    assert held("module.cover = { on = true, known = 1, decided = -1 }") is None and rt.eval("sent.l") == "place"
+    assert held("module.cover.careful = true") == 1, "it catches up"
+    assert held("module.cover.careful, module.cover.asking = false, 7") == 1
+    assert held("module.cover.on = false") is None and rt.eval("sent.l") is None
+
+
+def test_after_a_silence_a_game_waits_before_it_calls_itself_left_behind():
+    rt = input_lua()
+    rt.execute("Network.lateInputs = true")
+    receive(rt, 1)
+    rt.execute("now = now + 9000")
+    receive(rt, 3)  # everybody is past us, and that is the first we hear of it
+    stalled_for(rt, 9000)
+    for _ in range(3):
+        assert role(rt) is None
+        rt.execute("now = now + 999")
+        receive(rt, 3)
+    rt.execute("now = now + 999")
+    receive(rt, 3)
+    assert role(rt) is None
+    rt.execute("now = now + 4")
+    assert role(rt) == "behind"
+
+
 PRE_UPDATE_ENV = """
 SCREEN = { CAMP = 11, LEVEL = 12, TRANSITION = 13, DEATH = 14 }
 FADE = { NONE = 0, OUT = 1, LOAD = 2, IN = 3 }
 ENGINE_PAUSE_MASK = 1 | 2 | 8 | 16 | 32
-MENU_OFF_FRAMES = 8
 active = true
+module = { modPause = function(stands) modUiPauseWas = stands end }
 Network = { isInRun = function() return true end }
 EventSync = nil
 DesyncLog = nil
 function SafeCall(_, f, ...) return f(...) end
 function menuSyncTick() end
-function menuSyncStop() end
 modUiPauseWas = false
 menuSyncOn = false
-menuOffFrames = 0
 awaitLoadBoundary = true -- returns right after the held decision
 engaged = false
 localHeld = nil

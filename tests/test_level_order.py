@@ -321,6 +321,28 @@ def test_each_one_is_named_in_the_crash_trace_while_it_runs():
         "IN mod h2.lua:1 LEVEL", "OUT mod h2.lua:1 LEVEL"]
 
 
+def test_in_the_light_trace_a_pass_of_them_is_one_mark():
+    # dev105: hostedMark says whether it marked the callback singly; where it did not,
+    # there is nothing to mark done
+    rt = machine(salt=7919)
+    rt.execute("""
+        marks = {}
+        local open = false
+        DesyncLog = {
+            tracing = function() return true end,
+            frameMark = function(name) marks[#marks + 1] = 'IN ' .. name end,
+            frameDone = function(name) marks[#marks + 1] = 'OUT ' .. name end,
+            hostedMark = function(name)
+                if not open then open = true; marks[#marks + 1] = 'IN+ ' .. name end
+                return false
+            end,
+        }
+    """)
+    register(rt, 3)
+    rt.execute("floor()")
+    assert list(rt.eval("marks").values()) == ["IN+ mod h1.lua:1 LEVEL"]
+
+
 def test_the_floors_order_is_reported_for_the_probe():
     host, peer = machine(salt=0), machine(salt=7919)
     register(host, 3)

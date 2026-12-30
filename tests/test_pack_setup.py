@@ -102,9 +102,54 @@ function cleanPath(p)
     return (norm(p):gsub("/+$", ""))
 end
 
+powershell = true    -- false: only a stand-in for it that does nothing, as Proton has
+unlinkable = nil     -- a file name that `mklink` can do nothing with
+
+-- `dir /b /s /a-d`: every file below, with its full path. And `mkdir` and `mklink /H`, many in one line.
+local function withoutPowershell(cmd)
+    local out = {}
+    local below = cmd:match('^dir /b /s /a%-d "([^"]+)"$')
+    if below ~= nil then
+        local base = cleanPath(below) .. "/"
+        for path in pairs(files) do
+            if path:sub(1, #base) == base then
+                out[#out + 1] = "C:\\\\Games\\\\Spelunky 2\\\\" .. path:gsub("/", "\\\\") .. "\\r\\n"
+            end
+        end
+        table.sort(out)
+        return table.concat(out)
+    end
+    if #cmd > 8191 then return "The command line is too long.\\r\\n" end
+    local at = 1
+    while true do
+        local _, stop, made = cmd:find('^mkdir "([^"]+)"', at)
+        if made ~= nil then
+            dirs[cleanPath(made)] = true
+        else
+            local link, target
+            _, stop, link, target = cmd:find('^mklink /H "([^"]+)" "([^"]+)"', at)
+            if link == nil then return nil end
+            link, target = cleanPath(link), cleanPath(target)
+            if dirs[link:match("^(.*)/")] and files[target] and files[link] == nil and target:match("[^/]+$") ~= unlinkable then
+                files[link] = files[target]
+            end
+        end
+        if stop == #cmd then return "" end
+        if cmd:sub(stop + 1, stop + 3) ~= " & " then return nil end
+        at = stop + 4
+    end
+end
+
 io.popen = function(cmd)
     commands[#commands + 1] = cmd
     local out = ""
+    if not powershell then
+        out = cmd:find("^powershell") and "" or withoutPowershell(cmd:gsub(" 2>&1$", ""))
+        if out ~= nil then
+            return { read = function() local all = out; out = ""; return all end, close = function() end }
+        end
+        out = ""
+    end
     local listing = cmd:match('^dir /b /ad "([^"]+)"')
     local exists = cmd:match('^if exist "([^"]+)" %(echo yes%)')
     local mkdirIf = cmd:match('^if not exist "[^"]+" %(mkdir "([^"]+)"%)')
@@ -344,6 +389,57 @@ def test_the_assets_land_where_the_asking_script_will_look():
     assert rt.eval("dirs['Mods/Packs/%s/res']" % OWN) is True
     source = rt.eval("files['Mods/Packs/%s/.mo_source']" % OWN)
     assert str(source) == "mod.a"
+
+
+def with_files(count=5):
+    """A mod with files in folders of folders, some with names that `cmd` reads something into."""
+    tree = pack("mod.a", assets=True)
+    names = ["res/art.png", "res/sub dir/a & b.png", "res/sub dir/deep/50%.png", "Data/Textures/x.png"]
+    names += ["res/a_picture_with_a_rather_long_name_%d.png" % n for n in range(count)]
+    for name in names:
+        tree["Mods/Packs/mod.a/" + name] = "of " + name
+    tree["Mods/Packs/.db/Mods/mod.a/res"] = "dir"
+    tree["Mods/Packs/.db/Mods/mod.a/res/art.DDS"] = "converted"
+    return tree, names
+
+
+@pytest.mark.parametrize("count", [5, 400])
+def test_without_powershell_the_files_get_there_as_well(count):
+    """Proton has only a stand-in for PowerShell, which does nothing (Linux, Steam Deck), and some PCs do not allow it.
+    Until dev133 no mod with files of its own could be set up there."""
+    tree, names = with_files(count)
+    rt = runtime(load_order=ORDER, tree=tree)
+    rt.execute("powershell = false")
+    rt.eval("PackSetup.apply")(rt.table("mod.a"))
+    for name in names:
+        assert rt.eval("files['%s']" % companion(name)) == "of " + name, name
+    assert rt.eval("files['Mods/Packs/.db/Mods/%s/res/art.DDS']" % OWN) == "converted"
+    assert len(list(rt.eval("PackSetup.setupProblems")("mod.a").values())) == 0
+    assert max(len(str(c)) for c in rt.eval("commands").values()) < 8191 - len("cmd.exe /c  2>&1")
+    # and away again, with the mod's own still there
+    rt.eval("PackSetup.clear")()
+    assert rt.eval("files['%s']" % companion("res/art.png")) is None
+    assert rt.eval("files['Mods/Packs/mod.a/res/art.png']") == "of res/art.png"
+
+
+def test_without_powershell_it_is_all_or_nothing():
+    """A texture that a mod defines and that is not there ends the game with no word in any log. So a folder that did not
+    come over whole does not count as there, and the mod is not started (setupProblems)."""
+    tree, _ = with_files()
+    rt = runtime(load_order=ORDER, tree=tree)
+    rt.execute("powershell = false; unlinkable = 'a & b.png'")
+    report = rt.eval("PackSetup.apply")(rt.table("mod.a"))
+    assert "mod.a: res FAILED to link" in [str(v) for v in report["steps"].values()]
+    assert "mod.a: Data linked" in [str(v) for v in report["steps"].values()]
+    problems = [str(v) for v in rt.eval("PackSetup.setupProblems")("mod.a").values()]
+    assert len(problems) == 1 and problems[0].startswith("res/ never reached this pack"), problems
+
+
+def test_with_powershell_nothing_else_is_asked():
+    tree, _ = with_files()
+    rt = runtime(load_order=ORDER, tree=tree)
+    rt.eval("PackSetup.apply")(rt.table("mod.a"))
+    assert not [c for c in rt.eval("commands").values() if "mklink" in str(c) or "/s /a-d" in str(c)]
 
 
 def test_the_companion_has_no_main_lua():

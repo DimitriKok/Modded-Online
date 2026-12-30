@@ -206,6 +206,34 @@ def test_a_render_screen_id_is_not_taken_for_one_of_ours(sandbox):
     assert int(rt.eval("report.refused")) == 1
 
 
+def test_clearing_one_a_second_time_is_nothing_to_speak_of(sandbox):
+    """Every game of room SDKY showed this as an error once, on leaving 1-1. The engine
+    does nothing for an id it does not have."""
+    rt = sandbox
+    rt.execute("""
+        id = env.set_callback(function() end, ON.GAMEFRAME)
+        env.clear_callback(id); env.clear_callback(id)
+        gib = env.set_on_player_instagib(1234, function() end)
+        env.clear_callback(gib); env.clear_callback(gib)
+    """)
+    assert [int(v) for v in rt.eval("cleared").values()] == [int(rt.eval("id")), int(rt.eval("gib"))]
+    assert int(rt.eval("report.refused")) == 0
+    assert list(rt.eval("said").values()) == [] and logged(rt) == []
+
+
+def test_one_the_mod_never_had_is_left_alone_and_said_in_the_log_only(sandbox):
+    rt = sandbox
+    rt.execute("""
+        ours = set_callback(function() end, ON.GAMEFRAME)
+        env.ours = ours
+        load("\\nclear_callback(ours) clear_callback(ours)", "@Mods/Packs/fake.mod/main.lua", "t", env)()
+    """)
+    assert list(rt.eval("cleared").values()) == []
+    assert int(rt.eval("report.refused")) == 2
+    assert list(rt.eval("said").values()) == [], "nothing on the screen"
+    assert len(logged(rt)) == 1 and "fake.mod/main.lua:2)" in logged(rt)[0], logged(rt)
+
+
 def test_a_screen_that_does_not_exist_hands_back_nothing(sandbox):
     rt = sandbox
     rt.execute("id = env.set_pre_render_screen(99, function() end)")
@@ -310,7 +338,7 @@ def test_the_same_function_on_two_events_is_two_first_errors(sandbox):
 def traced(tmp_path, monkeypatch):
     (tmp_path / "Mods" / "Packs" / "fake.mod").mkdir(parents=True)
     monkeypatch.chdir(tmp_path)
-    rt = trace.host_runtime(tmp_path, flags=["mo_trace.on"])
+    rt = trace.host_runtime(tmp_path, flags=["mo_trace.on=full"])
     rt.execute("""
         ON.PRE_LEVEL_DESTRUCTION = 140
         handed = {}
@@ -385,7 +413,7 @@ def phase(rt, name, *args):
 def test_a_teardown_leaves_a_mark_per_phase(tmp_path):
     """After `OUT mod helpers2.lua:533` the UVLQ trace had nothing: the teardown that
     followed runs none of our per-frame callbacks."""
-    rt = trace.runtime(tmp_path, flags=["mo_trace.on"], engine=PHASES)
+    rt = trace.runtime(tmp_path, flags=["mo_trace.on=full"], engine=PHASES)
     phase(rt, "PRE_LEVEL_DESTRUCTION")
     assert frame_line(tmp_path).startswith("OUT load:PRE_LEVEL_DESTRUCTION | ")
     phase(rt, "PRE_LAYER_DESTRUCTION", 1)
@@ -394,9 +422,68 @@ def test_a_teardown_leaves_a_mark_per_phase(tmp_path):
     assert frame_line(tmp_path).startswith("OUT load:POST_LEVEL_DESTRUCTION | ")
 
 
+def test_a_teardown_names_each_hosted_callback_it_runs(tmp_path):
+    """Room FVSF's server game closed after `load: PRE_LAYER_DESTRUCTION 0`. The light
+    trace marks the first of a run of hosted callbacks only, so its last line could not
+    have told the callback that closed the game from one that had returned."""
+    rt = trace.runtime(tmp_path, flags=["mo_trace.on"], engine=PHASES)
+    mark, done = rt.eval("DesyncLog.hostedMark"), rt.eval("DesyncLog.frameDone")
+    assert mark("mod a.lua:1") is False and mark("mod b.lua:2") is False
+    assert frame_line(tmp_path).startswith("IN+ mod a.lua:1 | "), "play is traced lightly"
+    phase(rt, "PRE_LEVEL_DESTRUCTION")
+    phase(rt, "PRE_LAYER_DESTRUCTION", 0)
+    assert mark("mod a.lua:1") is True
+    done("mod a.lua:1")
+    assert frame_line(tmp_path).startswith("OUT mod a.lua:1 | "), "it returned: the engine is next"
+    assert mark("mod b.lua:2") is True
+    assert frame_line(tmp_path).startswith("IN  mod b.lua:2 | ")
+    for _ in range(2000):  # bounded, and each layer has its own share
+        mark("mod c.lua:3")
+    assert mark("mod c.lua:3") is False
+    phase(rt, "PRE_LAYER_DESTRUCTION", 1)
+    assert mark("mod d.lua:4") is True
+    phase(rt, "POST_LEVEL_DESTRUCTION")
+    assert mark("mod e.lua:5") is False, "the next level's build is traced lightly again"
+    assert not (tmp_path / "crash_notes.txt").exists()
+
+
+def test_a_teardown_arms_nothing_without_the_flag(tmp_path):
+    rt = trace.runtime(tmp_path, engine=PHASES)
+    phase(rt, "PRE_LAYER_DESTRUCTION", 0)
+    assert rt.eval("DesyncLog.hostedMark")("mod a.lua:1") is False
+    assert not (tmp_path / "crash_frame.txt").exists()
+
+
+def test_each_phase_of_a_load_is_in_the_runs_own_log(tmp_path):
+    """Room XPUI's simulation server stopped on a black screen leaving 2-1. Its log ends
+    `<< preLoadScreen`; how far the load had got was in two other files on that box,
+    which the next launch writes over. With or without the trace, the log now says."""
+    for where, flags in (("traced", ["mo_trace.on"]), ("plain", [])):
+        (tmp_path / where).mkdir()
+        rt = trace.runtime(tmp_path / where, flags=flags, engine=PHASES)
+        phase(rt, "PRE_LEVEL_DESTRUCTION")          # no run yet: no log to write to
+        assert not (tmp_path / where / "desync_log.txt").exists()
+        rt.execute("DesyncLog.init()")
+        phase(rt, "PRE_LEVEL_DESTRUCTION")
+        phase(rt, "PRE_LAYER_DESTRUCTION", 1)
+        phase(rt, "POST_LEVEL_DESTRUCTION")
+        text = (tmp_path / where / "desync_log.txt").read_text(encoding="utf-8")
+        lines = [l.split("] ", 1)[1] for l in text.splitlines() if "] load: " in l]
+        assert lines == ["load: PRE_LEVEL_DESTRUCTION", "load: PRE_LAYER_DESTRUCTION 1",
+                         "load: POST_LEVEL_DESTRUCTION"], (where, text)
+
+
+def test_the_three_phases_event_sync_brackets_are_not_said_twice(tmp_path):
+    rt = trace.runtime(tmp_path, engine=PHASES)
+    logged = rt.eval("DesyncLog.LOAD_PHASES_LOGGED")
+    for name in ("PRE_LOAD_SCREEN", "PRE_LEVEL_GENERATION", "POST_LEVEL_GENERATION"):
+        assert logged[name] is None, name
+    assert logged["PRE_LEVEL_DESTRUCTION"] is True and logged["POST_LOAD_SCREEN"] is True
+
+
 def test_a_load_screen_mark_never_skips_the_load(tmp_path):
     """PRE_LOAD_SCREEN reads a true as "do not load this screen"."""
-    for where, flags in (("traced", ["mo_trace.on"]), ("plain", [])):
+    for where, flags in (("traced", ["mo_trace.on=full"]), ("plain", [])):
         (tmp_path / where).mkdir()  # a flag file is the pack folder's, so one each
         rt = trace.runtime(tmp_path / where, flags=flags, engine=PHASES)
         assert phase(rt, "PRE_LOAD_SCREEN") is None
@@ -404,7 +491,7 @@ def test_a_load_screen_mark_never_skips_the_load(tmp_path):
 
 
 def test_a_screen_change_is_noted(tmp_path):
-    rt = trace.runtime(tmp_path, flags=["mo_trace.on"], engine=PHASES)
+    rt = trace.runtime(tmp_path, flags=["mo_trace.on=full"], engine=PHASES)
     phase(rt, "PRE_LOAD_SCREEN")
     notes = (tmp_path / "crash_notes.txt").read_text(encoding="utf-8")
     assert "load: screen 12 -> 13 | sim " in notes, notes
@@ -424,7 +511,7 @@ def test_the_phases_are_registered_whatever_the_flags(tmp_path):
     machine and not the other would shift every id after it -- the hosted mod's too."""
     (tmp_path / "traced").mkdir()
     (tmp_path / "plain").mkdir()
-    traced_rt = trace.runtime(tmp_path / "traced", flags=["mo_trace.on"], engine=PHASES)
+    traced_rt = trace.runtime(tmp_path / "traced", flags=["mo_trace.on=full"], engine=PHASES)
     plain_rt = trace.runtime(tmp_path / "plain", engine=PHASES)
     assert traced_rt.eval("DesyncLog.tracing()") is True
     assert plain_rt.eval("DesyncLog.tracing()") is False

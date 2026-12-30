@@ -578,3 +578,17 @@ def test_a_peer_says_when_the_on_level_order_differs():
     rt.execute("onWorldChkG({ s = 9, sd = 111, e = 222, w = { x = 2 } }, 1)")
     said = [str(v) for v in rt.eval("events").values()]
     assert said == ["WATER PROBE seq=9: DIFFERENT", "ON.LEVEL ORDER seq=9: DIFFERENT"], said
+
+
+def test_a_late_digest_from_the_first_attempt_cannot_condemn_the_restart():
+    rt = gate()
+    rt.execute("""
+        seq = 1
+        EventSync = { runToken = 78, sameRun = function(r) return r == nil or r == 78 end }
+        module.sendWorldDigest()
+        onWorldChkG({s = 1, sd = 111, e = 333, rt = 77}, 1)
+    """)
+    assert rt.eval("floorMismatchSeq") is None
+    assert rt.eval("sent[1].payload.rt") == 78
+    rt.execute("onWorldChkG({s = 1, sd = 111, e = 333, rt = 78}, 1)")
+    assert rt.eval("floorMismatchSeq") == 1

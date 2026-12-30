@@ -187,6 +187,10 @@ end
 
 --- From the GUI frame: our spelunker, to the room, while we are in the camp.
 local function sendTick()
+    -- A simulation server's camp spelunker is nobody's: show it to no one.
+    if Network ~= nil and Network.isServer ~= nil and Network.isServer() then
+        return
+    end
     local here = inCamp()
     if not here then
         if inCampLastFrame then

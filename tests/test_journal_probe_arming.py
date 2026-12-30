@@ -13,6 +13,9 @@ count the engine offers standalone -- has never been taken: it cost per-frame
 tracing. `mo_journalprobe.on` arms the logging half on its own, and the line now goes
 to the desync log as well as the trace.
 
+Since then the remedy works by itself, without any file (tests/test_custom_journal.py),
+and the probe only writes down. Both files still arm it.
+
 Run:  python -m pytest tests/test_journal_probe_arming.py -q
 """
 
@@ -65,10 +68,13 @@ def test_the_measurement_reaches_the_desync_log_not_only_the_trace():
     assert "DesyncLog.earlyEvent" in body
 
 
-def test_the_override_says_so_in_the_desync_log_too():
-    at = MOD_HOST.index("OVERRIDING the page list")
-    body = MOD_HOST[at - 400:at + 700]
+def test_what_the_engine_is_handed_goes_to_both_sinks_too():
+    """The lines about a mod's own pages come before the engine gets them, and have to be there if the game closes over them.
+    What they say is tested in tests/test_custom_journal.py."""
+    at = MOD_HOST.index("function journal.say(fmt, ...)")
+    body = MOD_HOST[at:MOD_HOST.index(NL + "end", at)]
     assert "DesyncLog.earlyEvent" in body
+    assert "journalNote(" in body
 
 
 def test_the_boot_line_names_every_flag_that_arms_it():
@@ -176,12 +182,12 @@ def test_max_page_count_is_read_where_journal_ui_actually_exists():
     assert 'journalField("max_page_count")' in render_probe()
 
 
-def test_an_empty_override_flag_picks_the_useful_mode_not_the_control():
+def test_an_empty_override_flag_does_not_pick_the_control():
     """A player creating the flag to stop a crash got `restore` -- the engine's own
     list, which is the non-crashing CONTROL for an experiment. The crash stopped and
-    the journal silently showed VANILLA pages instead of the mod's."""
-    assert 'local mode = "sameids"' in MOD_HOST
-    assert 'local mode = "restore"' not in MOD_HOST
+    the journal silently showed VANILLA pages instead of the mod's. So that takes the
+    word itself, in the one place that looks at what the file says."""
+    assert MOD_HOST.count('journal.switch() == "restore"') == 1
 
 
 def test_a_failed_field_read_reports_the_message_not_the_path():

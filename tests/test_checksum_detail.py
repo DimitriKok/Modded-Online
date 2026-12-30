@@ -28,20 +28,39 @@ INPUT_SYNC = (PACK / "src" / "inputSync.lua").read_text(encoding="utf-8").replac
 NL = chr(10)
 
 
+def _fn(start: str) -> str:
+    i = INPUT_SYNC.index(start)
+    return INPUT_SYNC[i:INPUT_SYNC.index(NL + "end" + NL, i) + len(NL + "end" + NL)]
+
+
 def _block() -> str:
+    # sendChecksum leaves out a departed player past the cutoff (pastCutoff, dev89),
+    # keeps our spelunkers' exact record (coreRecord) and holds a checksum taken on a
+    # guess (anyGuessBefore, dev90)
+    helpers = (_fn("local function pastCutoff(gone)") + _fn("local function exact(n)")
+               + _fn("local function coreRecord()") + _fn("local function anyGuessBefore(at)"))
     start = INPUT_SYNC.index("-- What a checksum stands for, sent along with it.")
     on = INPUT_SYNC.index("local function onChecksum(payload, originSlot)")
     end = INPUT_SYNC.index(NL + "end" + NL, on) + len(NL + "end" + NL)
-    return INPUT_SYNC[start:end]
+    return helpers + INPUT_SYNC[start:end]
 
 
 ENV = """
 module = {}
 seq, offset = 23, 2760
+predictBuf, deferredChecks, myCore = {}, {}, {}
+CHECK_EVERY = 120
+function get_entity() return nil end
 coopSlots = { [1] = 1, [2] = 2 }
 goneSlots = {}
+-- what onChecksum closes over since dev88: players compare only among themselves
+observer = false
+function inRoster(slot)
+    for _, s in pairs(coopSlots) do if s == slot then return true end end
+    return false
+end
 checksums = {}
-desyncStreak, desyncReported, mismatchLines = 0, false, 0
+desyncStreak, desyncReported, mismatchLines, mismatchTotal = 0, false, 0, 0
 DESYNC_STREAK_ALARM = 3
 players = {
     [1] = { x = 3.43, y = 109.05, health = 2, layer = 0 },
@@ -150,7 +169,7 @@ def test_the_alarm_sends_the_log_at_the_popup():
         rt.execute(f"offset = {f}")
         sent = send(rt)
         rt.eval("T.onChecksum")(theirs(rt, sent, h=1), 2)
-    assert list(rt.eval("toasts").values()) == ["Desync detected — a mod is behaving non-deterministically"]
+    assert list(rt.eval("toasts").values()) == ["Desync detected — the games disagree on player state"]
     assert int(rt.eval("alarms")) == 1
     shipped = [dict(s) for s in rt.eval("shipped").values()]
     assert shipped == [{"reason": "POSITION DESYNC at 23:3000", "key": 23}]

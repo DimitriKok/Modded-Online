@@ -11,12 +11,16 @@
 /strings00_mod.str
 /.mo_source
 /mo_patched_textures.txt
+/mo_setup_undo.txt
+# ...and its pictures from anywhere else, with the list of what has come from it.
+/mo_pictures/
+/mo_files.txt
 
-# The hosted mod's progression, and saveShare's parked copies of it.
+# What this player has reached in the mods (src/saveShare.lua), and the game's own copy of its save.
 /save.dat
 /savegame.sav
-*.mo_mine
-*.mo_absent
+/savegame.bak
+*.mo_*
 /mo_own_fields.txt
 
 # Flag files. Every one of these changes behaviour, and a committed one would be a
@@ -26,19 +30,35 @@
 # ...as Windows Explorer names them with file extensions hidden
 /mo_*.on.txt
 /mo_fatal_calls.txt
+# Server mode: the room code a simulation server is running (see SERVER_MODE.md).
+/mo_server_room.txt
+/mo_server_id.txt
+# Who this game is to the relay (src/netCore.lua). Another game with the same file is that player.
+/mo_player_id.txt
+# The snapshot experiment's report and dumps (see SNAPSHOT_EXPERIMENT.md).
+/mo_snapshot_*.txt
+/mo_snapshot_*.json
 
 # Diagnostic output.
 /desync_log.txt
 /desync_log.prev.txt
 /crash_frame.txt
+/crash_frame.prev.txt
 /crash_notes.txt
+/crash_notes.prev.txt
+/mo_rollback_report.txt
+/mo_rollback_verdict.txt
 /mo_journal.txt
 /mo_menuprobe.txt
 /mo_vanillaui.txt
 /modded_online_boot.log
+# The relay's own log (server/server.py, 1.0.18), and the copies it rotates out.
+/server/relay_log.txt*
 # ...and every other log, e.g. the test players' (server/fake_player.py writes
 # test_player_<name>.log here).
 *.log
+# What a relay and a bridge that the game started have said (src/netCore.lua).
+/server/*.out
 
 # Local settings.
 /config.json

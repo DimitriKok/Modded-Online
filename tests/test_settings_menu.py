@@ -40,6 +40,8 @@ SCREEN = { TITLE = 3, MENU = 4, CHARACTER_SELECT = 9, CAMP = 11, LEVEL = 12, TRA
 FADE = { NONE = 0 }
 function get_local_state() return { screen = SCREEN.MENU, loading = FADE.NONE } end
 function get_ms() return 100000 end
+released = false
+function IsRelease() return released end
 saves, launched, stopped, synced = 0, 0, 0, 0
 Network = {
     -- firstRunDone: past the first-run popups (tests/test_first_run.py covers those)
@@ -47,6 +49,7 @@ Network = {
                firstRunDone = true },
     saveConfig = function() saves = saves + 1 end,
     MAX_TEST_PLAYERS = 3,
+    testPlayers = function() return released and 0 or math.floor(tonumber(Network.config.testPlayer) or 0) end,
     launchTestPlayer = function() launched = launched + 1 end,
     stopTestPlayers = function() stopped = stopped + 1 end,
     isInRun = function() return false end,
@@ -139,7 +142,7 @@ def test_escape_on_the_root_page_closes_the_menu():
     assert rows(frame(rt)) == []
 
 
-def test_settings_holds_the_three_moved_settings_and_the_three_new_ones():
+def test_settings_in_menu_order():
     rt = runtime()
     drawn = open_settings(rt)
     assert "- SETTINGS -" in texts(drawn)
@@ -150,6 +153,7 @@ def test_settings_holds_the_three_moved_settings_and_the_three_new_ones():
         "AUTOMATICALLY SEND LOGS  [OFF]",
         "AUTOMATICALLY SYNC DATA  [OFF]",
         "ENABLE DEBUG MESSAGES  [OFF]",
+        "AUTO RESYNC FLOOR  [OFF]",
         "BACK",
     ]
 
@@ -213,6 +217,19 @@ def test_the_moved_settings_still_do_what_they_did():
     assert int(rt.eval("saves")) == 2, "HIDE ROOM CODE and TEST PLAYERS each save once"
 
 
+def test_a_released_build_has_no_test_players():
+    """The row would put strangers into a room, and needs Python. Every other row is where it was."""
+    rt = runtime()
+    before = [row for row in rows(open_settings(rt)) if "TEST PLAYERS" not in row]
+    rt = runtime()
+    rt.execute("released = true; Network.config.testPlayer = 2")
+    assert rows(open_settings(rt)) == before
+    for _ in before[:-1]:  # (the last one is BACK)
+        frame(rt, "Z")
+        frame(rt, "DOWN")
+    assert int(rt.eval("launched")) == 0 and int(config(rt, "testPlayer")) == 2
+
+
 def test_back_returns_to_the_root_page_on_settings():
     rt = runtime()
     open_settings(rt)
@@ -230,11 +247,11 @@ def test_escape_from_settings_goes_back_to_the_root_page():
 
 
 def test_every_row_clears_the_footer():
-    """SETTINGS has seven rows under a subtitle, so they sit a little closer: the
+    """SETTINGS has eight rows under a subtitle, so they sit a little closer: the
     last one's highlight bar must still end above the footer line. The root page
     keeps the full spacing."""
     rt = runtime()
-    for drawn, count in ((open_settings(rt), 7), (frame(rt, "ESCAPE"), 5)):
+    for drawn, count in ((open_settings(rt), 8), (frame(rt, "ESCAPE"), 5)):
         row_ys = [float(d["y"]) for d in drawn if d["size"] in ROW_SIZES]
         footer_y = [float(d["y"]) for d in drawn if d["size"] == FOOTER_SIZE][0]
         assert len(row_ys) == count
@@ -258,3 +275,15 @@ def test_the_title_and_subtitle_are_centred():
         assert float(d["size"]) == size
         width = len(text) * size * 0.00035
         assert abs(float(d["x"]) + width / 2) < 1e-9, (text, float(d["x"]), -width / 2)
+
+
+def test_auto_resync_is_an_independent_saved_choice():
+    rt = runtime()
+    open_settings(rt)
+    frame(rt, "UP")
+    frame(rt, "UP")
+    drawn = frame(rt, "Z")
+    assert "> AUTO RESYNC FLOOR  [ON]" in rows(drawn)
+    assert "Restarts the floor if all opt in" in texts(drawn)
+    assert config(rt, "autoFloorResync") is True and int(rt.eval("saves")) == 1
+    assert not config(rt, "autoSyncSave")

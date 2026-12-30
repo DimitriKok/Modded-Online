@@ -38,7 +38,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 HOST = "127.0.0.1"
 PORT = 26911
 INPUT_DELAY = 4
-REDUNDANCY = INPUT_DELAY * 2 + 4     # inputSync: INPUT_DELAY * 2 + 4
+REDUNDANCY = max(12, INPUT_DELAY * 2 + 4) + 6
 KEEPALIVE_S = 0.1
 NEW_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 CTRL_BREAK = getattr(signal, "CTRL_BREAK_EVENT", signal.SIGTERM)
@@ -63,6 +63,10 @@ class Game(asyncio.DatagramProtocol):
         self.inbox = asyncio.Queue()
         self.lobby = None
         self.run_starts = 0
+        self.start = None
+        self.doors = []
+        self.epoch = None
+        self.screen_epoch = None
         self.votes_from_peer = 0
         self.ack_high = 0
         self.peer_datagrams = 0
@@ -83,7 +87,7 @@ class Game(asyncio.DatagramProtocol):
         if t == "state":
             d = msg.get("d") or {}
             s, f, i = d.get("s"), d.get("f"), d.get("i")
-            if isinstance(i, list):
+            if isinstance(i, list) and d.get("epoch") == self.epoch:
                 self.peer_datagrams += 1
                 for n in range(len(i)):
                     self.have.add((s, f + n))
@@ -92,8 +96,13 @@ class Game(asyncio.DatagramProtocol):
         elif t == "event":
             self.ack_high = max(self.ack_high, msg["seq"])
             self.send({"t": "ack", "seq": self.ack_high})
+            if msg.get("k") == "floor_go":
+                self.doors.append((msg.get("slot"), msg["p"]))
             if msg.get("k") == "run_start":
                 self.run_starts += 1
+                self.start = msg["p"]
+                self.epoch = msg["p"].get("epoch")
+                check(self.epoch == msg["seq"], "the dummy keeps run IDs enabled")
             if msg.get("k") == "restart_vote" and msg.get("slot") != self.slot:
                 self.votes_from_peer += 1
         elif t == "lobby":
@@ -125,11 +134,13 @@ class Game(asyncio.DatagramProtocol):
             return
         base = max(0, self.my_recorded - REDUNDANCY + 1)
         self.send({"t": "state", "d": {"s": self.seq, "f": base,
+                                       "epoch": self.screen_epoch,
                                        "i": [0] * (self.my_recorded - base + 1)}})
 
     def engage(self, seq):
         """inputSync.engage: new screen -> next sequence, prefill the delay window."""
         self.seq, self.offset, self.my_recorded = seq, 0, INPUT_DELAY - 1
+        self.screen_epoch = self.epoch  # old resends keep the ID they were recorded under
         for f in range(INPUT_DELAY):
             self.have.add((seq, f))   # engage() prefills every roster slot locally
 
@@ -194,7 +205,7 @@ async def full_room_test():
     loop = asyncio.get_running_loop()
     game = Game()
     await loop.create_datagram_endpoint(lambda: game, local_addr=(HOST, 0))
-    game.send({"t": "create", "name": "Host", "port": 0,
+    game.send({"t": "create", "name": "Host", "port": 0, "inputv": 1,
                "mod": "Modded Online", "modv": "test-fingerprint"})
     joined = await game.expect("joined")
     game.room, game.slot = joined["room"], joined["slot"]
@@ -225,6 +236,45 @@ async def full_room_test():
         alive.cancel()
 
 
+async def referee_test():
+    """You go along with the relay's referee (refv), as every game does since dev129. The dummy
+    has no world of its own to compare. It must not switch that off for the room, and a door opens
+    by the relay's word as soon as the dummy has followed you there."""
+    loop = asyncio.get_running_loop()
+    game = Game()
+    await loop.create_datagram_endpoint(lambda: game, local_addr=(HOST, 0))
+    game.send({"t": "create", "name": "Host", "port": 0, "mod": "Modded Online", "modv": "test-fingerprint",
+               "inputv": 1, "floorv": 1, "gearv": 1, "supplyv": 1, "healthv": 1, "goldv": 1, "dicev": 1,
+               "takev": 2, "worldv": 2, "coverv": 1, "refv": 2})
+    joined = await game.expect("joined")
+    game.room, game.slot = joined["room"], joined["slot"]
+    alive = asyncio.ensure_future(game.heartbeat())
+    bots = [spawn(game.room, "Test Dummy", 195)]
+    try:
+        await wait_for(lambda: game.lobby and len(game.lobby["players"]) == 2, 20.0)
+        game.send({"t": "ready", "ready": True, "char": 194})
+        await wait_for(lambda: all(p["ready"] for p in game.lobby["players"]), 10.0)
+        game.send({"t": "start"})
+        await wait_for(lambda: game.run_starts == 1)
+        check(game.start is not None and game.start.get("refv") == 2 and game.start.get("floorv") == 1,
+              "the relay decides in a room with a dummy in it")
+        for screen in (1, 2):
+            game.engage(screen)
+            if not await game.run_frames(60, f"screen {screen}"):
+                return
+        began = loop.time()
+        game.send({"t": "event", "cseq": 1, "k": "tready", "epoch": game.epoch, "p": {
+            "k": 1, "e": game.epoch, "s": 2, "v": {"o": [1, 1, 1], "w": 1, "l": 2, "t": 1, "a": 5, "b": -6}}})
+        await wait_for(lambda: game.doors, 5.0)
+        took = (loop.time() - began) * 1000
+        slot, go = game.doors[0] if game.doors else (None, {})
+        check(slot == 0 and [go.get(k) for k in ("s", "w", "l", "t", "a", "b")] == [2, 1, 2, 1, 5, -6],
+              f"a door opens by the relay's word, {took:.0f} ms after you were there")
+    finally:
+        kill(bots)
+        alive.cancel()
+
+
 async def main():
     loop = asyncio.get_running_loop()
     _, server = await loop.create_datagram_endpoint(
@@ -233,7 +283,7 @@ async def main():
 
     game = Game()
     await loop.create_datagram_endpoint(lambda: game, local_addr=(HOST, 0))
-    game.send({"t": "create", "name": "Host", "port": 0,
+    game.send({"t": "create", "name": "Host", "port": 0, "inputv": 1,
                "mod": "Modded Online", "modv": "test-fingerprint"})
     joined = await game.expect("joined")
     game.room, game.slot = joined["room"], joined["slot"]
@@ -319,6 +369,9 @@ async def main():
 
     print("\n[5] a FULL ROOM: three dummies, started from the lobby")
     await full_room_test()
+
+    print("\n[6] a room that goes by the relay's referee")
+    await referee_test()
 
     print()
     if failures:

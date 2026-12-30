@@ -25,6 +25,7 @@ local order = {}        -- pack names, in the order they were registered
 local frames = 0
 local appliedSignature = nil
 local deferred = nil    -- a selection waiting for the run to end
+local leftOut = nil     -- { a ticked mod with files of its own, the one that has the place }
 
 --- @param list string[]
 --- @return string
@@ -44,6 +45,12 @@ local function say(fmt, ...)
     if DesyncLog ~= nil and DesyncLog.line ~= nil then
         pcall(DesyncLog.line, "setup: %s", line)
     end
+end
+
+--- Every mod that could be ticked.
+--- @return string[]
+function module.installed()
+    return order
 end
 
 --- What the checkboxes currently say, in registration order.
@@ -79,6 +86,7 @@ local function applyNow(wanted)
     -- would leave the poll below permanently seeing a difference -- re-running the
     -- whole arrangement, and spawning a handful of processes, four times a second.
     appliedSignature = signature(wanted)
+    leftOut = report.rejected ~= nil and report.rejected[1] ~= nil and { report.rejected[1], report.owner } or nil
 
     for _, note in ipairs(report.notes) do
         say(note)
@@ -105,19 +113,21 @@ local function applyNow(wanted)
         .. " mounts are both read once, at startup.")
 end
 
+--- @return boolean
+local function inRun()
+    local ok, is = pcall(function() return Network ~= nil and Network.isInRun ~= nil and Network.isInRun() end)
+    return ok and is == true
+end
+
 --- Apply if it is safe to, and remember it for later if it is not.
 ---
---- Never mid-run: applying deletes and re-creates the junctions the running game has
+--- Never mid-run: applying deletes and re-creates the links the running game has
 --- its textures mounted through, and rewrites the load order underneath a session
 --- that is already using it.
 --- @param wanted string[]
 --- @return nil
 local function requestApply(wanted)
-    local inRun = false
-    pcall(function()
-        inRun = Network ~= nil and Network.isInRun ~= nil and Network.isInRun()
-    end)
-    if inRun then
+    if inRun() then
         if deferred == nil or signature(deferred) ~= signature(wanted) then
             deferred = wanted
             say("selection noted -- it will be set up when you leave the run.")
@@ -143,6 +153,96 @@ local function poll()
     if signature(wanted) ~= appliedSignature then
         requestApply(wanted)
     end
+end
+
+--- The mods that are ticked are the same as in the last start. Are their files too? (dev135)
+---
+--- An update of a mod is noticed here, and what has never been here comes now: packSetup.lua, "pictures from anywhere, and
+--- updates of a mod". The game has to be started once more after that, because Playlunky only looks at what is here as it starts.
+--- @param wanted string[]
+local function lookForUpdates(wanted)
+    local came = false
+    for _, name in ipairs(PackSetup.selection()) do
+        local steps, anew = PackSetup.refresh(name)
+        if anew then
+            say("'%s' puts other pictures over the game's than before. Setting it up anew.", name)
+            applyNow(wanted)
+            return
+        end
+        if PackSetup.isFresh(name) then
+            came = true
+        else
+            for _, step in ipairs(PackSetup.lendPictures(name)) do
+                steps[#steps + 1] = step
+            end
+        end
+        for _, step in ipairs(steps) do
+            say("  %s", step)
+        end
+    end
+    if came then
+        say("RESTART Playlunky for this to take effect. It looks at a mod's files as the game starts.")
+        askForRestart()
+    end
+end
+
+--- What is wrong with this player's choice of mods, as a sentence for the menu's bottom line. nil: nothing.
+---
+--- Nothing else tells them. What the setup says is for the log, and a mod that runs by itself looks right in every
+--- way until the games part. Starts no process, so the menu can ask whenever it opens.
+--- @return string?
+function module.note()
+    if rawget(_G, "PackSetup") == nil or rawget(_G, "Network") == nil then
+        return nil
+    end
+    if leftOut ~= nil then
+        return string.format("Only one mod with files of its own can be played online at a time. Take the tick away"
+            .. " at '%s' or '%s' in Playlunky's options", tostring(leftOut[2]), tostring(leftOut[1]))
+    end
+
+    local chosen, isChosen = PackSetup.selection(), {}
+    for _, name in ipairs(chosen) do
+        isChosen[name] = true
+    end
+    local alone = nil
+    for _, name in ipairs(Network.enabledScriptPacks()) do
+        local low = name:lower()
+        if low:find("modded", 1, true) ~= nil and low:find("online", 1, true) ~= nil then
+            return string.format("'%s' is a second Modded Online. Switch it off in Modlunky and restart the game", name)
+        end
+        alone = alone or name
+    end
+    if alone ~= nil then
+        -- (a tick switches it off by itself, see rewriteLoadOrder. One that has its tick was switched on again)
+        return string.format("'%s' runs by itself. %switch it off in Modlunky and restart the game", alone,
+            isChosen[alone] and "S" or "Tick it under Modded Online in Playlunky's options, or s")
+    end
+
+    local runs = {}
+    for _, name in ipairs(Network.hostedScriptPacks()) do
+        runs[name] = true
+    end
+    for _, name in ipairs(chosen) do
+        if not runs[name] then
+            local fault = ModHost ~= nil and ModHost.faults ~= nil and ModHost.faults[name] or nil
+            if fault ~= nil then
+                -- (dev135) Until dev134 this was "restart the game" too, and no restart helps against an error
+                fault = fault:match("^[^\r\n]*")
+                return string.format("'%s' stopped with an error as the game started: %s", name,
+                    #fault > 200 and fault:sub(1, 197) .. "..." or fault)
+            end
+            local changed = false -- by the first Modded Online: modHost's hostOne lets it in no more
+            pcall(function()
+                local f = io.open("Mods/Packs/" .. name .. "/main.lua", "r")
+                changed = ModHost.ourBlockIn(f:read("*a")) ~= nil
+                f:close()
+            end)
+            return changed
+                and string.format("'%s' was changed by the first Modded Online. Install it again and restart the game", name)
+                or string.format("'%s' does not run yet. Restart the game. If that does not help, install it again", name)
+        end
+    end
+    return nil
 end
 
 --- Register a checkbox per installed script pack.
@@ -185,13 +285,18 @@ function module.install()
     register_option_button("mo_setup_clear", "Undo Modded Online's setup",
         "Unlink every hosted mod's assets and put back the load_order.txt lines"
         .. " Modded Online commented out. Use this if something goes wrong -- it"
-        .. " leaves your mods exactly as they were.",
+        .. " leaves your mods exactly as they were. What you have reached in them"
+        .. " here is kept for when you tick them again.",
         function()
             for _, name in ipairs(order) do
                 local key = PackSetup.optionKey(name)
                 if rawget(_G, "options") ~= nil then
                     options[key] = false
                 end
+            end
+            if inRun() then
+                requestApply({}) -- it comes to the same, once the run is over
+                return
             end
             askForRestart()
             local report = PackSetup.clear()
@@ -202,6 +307,7 @@ function module.install()
                 say("  %s", step)
             end
             appliedSignature = ""
+            leftOut = nil
             say("setup undone. RESTART Playlunky to go back to playing the mods"
                 .. " normally. Do this BEFORE disabling Modded Online in Modlunky --"
                 .. " with it disabled we cannot run, and the assets would stay here"
@@ -248,6 +354,15 @@ function module.install()
     -- the options panel) is caught here, at the next boot, rather than being lost.
     local wanted = module.wanted()
     if signature(wanted) ~= appliedSignature then
+        -- Of two mods with files of their own one is never set up, however long both are ticked. That is
+        -- no change: until dev132 it was all built again at every start, and a restart asked for each time.
+        local possible, rejected, _, owner = PackSetup.plan(wanted)
+        if signature(possible) == appliedSignature then
+            appliedSignature = signature(wanted)
+            leftOut = { rejected[1], owner }
+        end
+    end
+    if signature(wanted) ~= appliedSignature then
         say("the mod selection changed since the last launch; setting it up now.")
         applyNow(wanted)
     else
@@ -265,6 +380,8 @@ function module.install()
             say("the setup is incomplete (%s) -- rebuilding it now.",
                 table.concat(problems, "; "))
             applyNow(wanted)
+        else
+            lookForUpdates(wanted)
         end
     end
 

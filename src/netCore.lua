@@ -1,15 +1,14 @@
 --- Modded Online — network session core.
---- Talks to the self-hosted Python server (see Documents/Modded online/server)
---- over UDP using the script API's udp_listen/udp_send (requires meta.unsafe).
+--- Talks to the relay (server/server.py) over UDP, through a socket of this game's own (requires
+--- meta.unsafe). See "transport" below.
 ---
 --- Sync model: the server is authoritative for the lobby, the adventure seed
 --- and the globally ordered event channel; identical mods + identical seed
 --- give identical world generation on every client, so only player state and
 --- world-affecting interactions travel over the wire.
 ---
---- All datagrams are JSON. Incoming data is queued by the udp callback and
---- only processed on the GUI frame, so game state is never touched from
---- outside the main update loop.
+--- All datagrams are JSON. What comes in is read and processed on the GUI frame only, so game
+--- state is never touched from outside the main update loop.
 
 local PROTOCOL_VERSION = 1
 
@@ -51,11 +50,13 @@ local module = {
     config = {
         serverHost = "127.0.0.1",
         serverPort = 26000,
+        -- (only without a socket of our own: the port we are heard on)
         listenPort = 26010,
         playerName = "Spelunker",
-        -- true: talk through a MANUALLY started client_bridge.py (advanced;
-        -- joining by a friend's IP launches the bridge automatically)
-        relayMode = false,
+        -- true: no socket of our own, but as it was until dev132: through client_bridge.py to a
+        -- relay that is not on this PC. That needs Python. A way back, should the new one fail.
+        -- (`relayMode` until dev132, when it did not matter. Whoever has that in their file did not ask for this)
+        useBridge = false,
         -- the friend's/server's address used by "Join game"
         joinHost = "",
         -- streamer-friendly: mask the room code everywhere it shows (menu field,
@@ -72,6 +73,9 @@ local module = {
         -- game's main menu comes up (see SaveShare.pollAutoSync). Opt-in: it
         -- writes into the hosted mod's own folder.
         autoSyncSave = false,
+        -- A floor restart costs the whole party its progress on that floor.
+        -- Each player must opt in before a server can suggest one.
+        autoFloorResync = false,
         -- the first-run popups (menuUI) have all been answered
         firstRunDone = false,
         -- SETTINGS > ENABLE DEBUG MESSAGES: show the print() lines that land at the
@@ -90,6 +94,8 @@ local module = {
     --- server's view of "a run is in progress" from lobby broadcasts; nil
     --- until the first one arrives. Used to notice the run ending elsewhere.
     roomStarted = nil,
+    --- the last run that we have heard of, if we have no part in it. (`inputEpoch` is the one that we are in, or were in last.)
+    otherRun = nil, --- @type integer?
     --- is this a PUBLIC (matchmaking) room? A guess is set at connect time from
     --- how we joined; the server's lobby broadcast then confirms it. Public
     --- lobbies ready up per-player via the main door and auto-start when all are
@@ -98,6 +104,13 @@ local module = {
     --- does the server we joined post desync logs to a Discord channel? From its
     --- `joined` reply; false on a server too old to say (see LogShip).
     serverForwardsLogs = false,
+    --- the room's simulation server, from the lobby broadcast: { slot, name } or nil
+    lobbySim = nil,
+    --- somebody who had the room before the host may be back in a moment (SaveShare). nil: the relay does not say it
+    awaitsHost = nil,
+    --- a run start is waiting for the room's simulation server to get to the
+    --- players' screen (the relay's begin_run): a moment, at most SIM_WAIT_S
+    simHold = false,
 }
 
 local CONFIG_PATH = PackPath("config.json")
@@ -133,10 +146,67 @@ local function connectNote(fmt, ...)
 end
 module.connectNote = connectNote
 
+-- ------------------------------------------------------------ server mode
+--
+-- A SIMULATION SERVER is this game, unattended, running a room's world with no
+-- player of its own (see SERVER_MODE.md). It is switched on by `mo_server.on` in the
+-- pack folder, and then, instead of waiting for someone to press HOST:
+--   * it connects to the server in config.json (serverHost / serverPort) and
+--     creates a room as a simulation server ({t="create", sim=1}), retrying until
+--     one is up, and again whenever it loses it;
+--   * the room's code goes in `mo_server_room.txt`, for whoever runs it to hand out;
+--   * it is the run host of every run (the server says so in run_start's `host`),
+--     so every world-host job -- the floor seeds, the floor fingerprints everyone is
+--     checked against, the money tally, the mod state a returning player is given --
+--     is done by a game nobody is playing, which never pauses, tabs out or quits.
+--
+-- The flag's first line may hold a four-letter room code to ask for, so an
+-- always-on server keeps one code across restarts. Empty means any code.
+local SERVER_FLAG = PackPath("mo_server.on")
+local SERVER_ROOM_FILE = PackPath("mo_server_room.txt")
+-- Who this game is to the relay, kept across launches so that one started again gets its place
+-- back: a simulation server its room (dev125), a player their slot in one (dev131). It is all
+-- it takes to be that game: not for anybody else's eyes.
+local SERVER_ID_FILE = PackPath("mo_server_id.txt")
+local PLAYER_ID_FILE = PackPath("mo_player_id.txt")
+local SERVER_RETRY_MS = 5000
+local serverRetryAtMs = 0
+
+--- Read once, at load: a flag that changes needs a restart, like every other.
+--- @return { code: string? }?
+local function readServerFlag()
+    local found = nil
+    pcall(function()
+        local f = io.open(SERVER_FLAG, "r")
+        if f == nil then
+            return
+        end
+        local line = f:read("*l") or ""
+        f:close()
+        local code = line:gsub("%s", ""):upper()
+        found = { code = (#code == 4 and code:find("^%a+$") ~= nil) and code or nil }
+    end)
+    return found
+end
+module.serverMode = readServerFlag()
+
+--- Is this game a simulation server: a world with no player of its own?
+--- @return boolean
+function module.isServer()
+    return module.serverMode ~= nil
+end
+
 local LOAD_ORDER_PATH = "Mods/Packs/load_order.txt"
 local SERVER_SCRIPT = PackPathWin("server/server.py")
 local HELLO_RETRY_MS = 1000   -- resend create/join while connecting
 local CONNECT_TIMEOUT_MS = 12000
+-- ...and to get back into the room we were in, when the line was gone (see rejoin). The relay
+-- keeps a player's place for two minutes, and half a minute of silence is behind us by then.
+local REJOIN_TIMEOUT_MS = 60000
+-- "Did that run end for everyone?" is asked again this often (endMyRun), and of a relay that
+-- never answers (before 1.0.35) only for so long.
+local ENDED_RETRY_MS = 500
+local ENDED_GIVE_UP_MS = 3000
 
 --- The local player's Steam persona name, read from the engine's online
 --- subsystem (`online.local_player.player_name`). This is populated from the
@@ -151,8 +221,13 @@ function module.steamName()
             local n = online.local_player.player_name
             if type(n) == "string" then
                 n = n:gsub("^%s+", ""):gsub("%s+$", "")
-                if n ~= "" then
-                    name = n:sub(1, 24)
+                -- 24 bytes at most, and no half letter at the end: the next byte must begin one
+                local cut = math.min(#n, 24)
+                while cut > 0 and cut < #n and n:byte(cut + 1) & 0xC0 == 0x80 do
+                    cut = cut - 1
+                end
+                if cut > 0 then
+                    name = n:sub(1, cut)
                 end
             end
         end
@@ -172,11 +247,11 @@ function module.refreshSteamName()
 end
 
 -- transport / channel internals
-local udpHandle = nil          -- keep the UdpServer handle referenced or the socket closes
-local boundPort = nil          -- the listen port we ACTUALLY bound (may differ from config
-                               -- if it was taken, e.g. a second game instance on this PC)
-local rxQueue = {}             -- raw datagram strings, drained each GUI frame
-local cid = nil                -- random client id, survives reconnects within a game launch
+local own = nil                -- { socket, to, fault }: our own socket and the relay's "ip:port" (openSocket)
+local udpHandle = nil          -- without one: what udp_listen gave us. It closes when nothing refers to it
+local boundPort = nil          -- ...and the port that is on
+local rxQueue = {}             -- raw datagram strings, gone through each GUI frame
+local cid = nil                -- who we are to the relay (PLAYER_ID_FILE, SERVER_ID_FILE)
 local nextCseq = 1             -- next outgoing reliable event seq
 local pendingOut = {}          -- cseq -> { msg = table, sentAt = ms }
 local appliedSeq = 0           -- highest contiguous server event seq we've applied
@@ -209,7 +284,10 @@ local serverVersionWarned = false  -- one warning per session, not per reconnect
 -- mod version told everyone to "update the server" every time -- for a server that
 -- was already correct. Bump this ONLY when server/server.py actually changes, and
 -- keep it equal to SERVER_VERSION there.
-local EXPECTED_SERVER_VERSION = "1.0.13"
+local EXPECTED_SERVER_VERSION = "1.0.40"
+-- The oldest one it can play on. Raise it when the client needs something that a relay before
+-- that does not do. Since 1.0.35 a relay says how a run went on, and answers per connection.
+module.OLDEST_RELAY = "1.0.35"
 local lastLoadingNoticeMs = 0
 -- how often the "I am about to load" warning may repeat while a load is pending
 local LOADING_NOTICE_MS = 500
@@ -225,10 +303,50 @@ local function nowMs()
     return get_ms()
 end
 
+--- 32 hex digits that no other game has. The clock since launch alone, as until dev130, gave
+--- the same ones to every game that got here in the same time.
 --- @return string
-local function newCid()
-    math.randomseed(nowMs())
-    return string.format("%08x%08x", math.random(0, 0x7FFFFFFF), math.random(0, 0x7FFFFFFF))
+local function newId()
+    module.idsMade = (module.idsMade or 0) + 1
+    local where = tonumber(tostring({}):match("0?x?(%x+)$") or "0", 16) or 0
+    pcall(math.randomseed, (os ~= nil and os.time ~= nil and os.time() or 0) * 1000 + nowMs() % 1000,
+        where + module.idsMade)
+    local id = ""
+    for _ = 1, 4 do
+        id = id .. string.format("%08x", math.random(0, 0xFFFFFFFF))
+    end
+    return id
+end
+
+--- The id that is kept in a file of the pack folder, or a new one, which is kept there then.
+--- @param file string
+--- @param mark string? # a second line that has to be there, or the id is not ours
+--- @param fresh boolean? # not the one that is there
+--- @return string
+local function keptId(file, mark, fresh)
+    local id = nil
+    pcall(function()
+        local f = io.open(file, "r")
+        if f ~= nil then
+            id = (f:read("l") or ""):match("^%s*(%x+)%s*$")
+            if mark ~= nil and (f:read("l") or ""):match("^%s*(%x+)%s*$") ~= mark then
+                id = nil
+            end
+            f:close()
+        end
+    end)
+    if id ~= nil and #id == 32 and not fresh then
+        return id
+    end
+    id = newId()
+    pcall(function()
+        local f = io.open(file, "w")
+        if f ~= nil then
+            f:write(id, "\n", mark ~= nil and mark .. "\n" or "")
+            f:close()
+        end
+    end)
+    return id
 end
 
 --- Fingerprint of the enabled SCRIPT packs, so the server can refuse
@@ -561,9 +679,12 @@ end
 --- server hands back the room's whole `modv` on a rejection, and both sides are
 --- structured (see loadOrderSignature), so this is a field-by-field diff rather
 --- than a shrug.
+---
+--- Each is written for the one who reads it: what they have to do now, or the room's host. Mods are ticked under
+--- Modded Online. One that is on in load_order.txt runs by itself, and is never the answer.
 --- @param theirsFull string # the room's "<version> + <signature>"
---- @return string # one short line for the menu
---- @return string[] # the detail, one line per difference
+--- @return string # what to do first, for the menu
+--- @return string[] # one line per difference
 function module.describeModMismatch(theirsFull)
     local function split(full)
         local version, sig = tostring(full):match("^(.-) %+ (.*)$")
@@ -584,13 +705,36 @@ function module.describeModMismatch(theirsFull)
 
     if myVersion ~= theirVersion then
         detail[#detail + 1] = string.format(
-            "Modded Online itself differs: you have %s, the room has %s.", myVersion, theirVersion)
-        return "Your Modded Online version differs from the room's", detail
+            "You have Modded Online %s, the room has %s. All need the same one.", myVersion, theirVersion)
+        return detail[1], detail
     end
 
     -- A pack missing on one side whose CONTENTS match a pack missing on the other
     -- is the same mod in a differently named folder -- by far the easiest of these
     -- to fix, and completely invisible without saying so.
+    local function byItself(name)
+        return string.format("'%s' runs by itself in the room. Its host has to tick it under Modded Online in"
+            .. " Playlunky's options and restart the game.", name)
+    end
+    --- Is a mod in our Mods/Packs, and is it ticked under Modded Online? The name came from another player.
+    local function isHere(name)
+        local installed, ticked = false, false
+        pcall(function()
+            if name:find('[/\\:*?"<>|%c]') ~= nil or name:sub(1, 1) == "." then
+                return
+            end
+            local f = io.open("Mods/Packs/" .. name .. "/main.lua", "r")
+            if f ~= nil then
+                f:close()
+                installed = true
+                for _, chosen in ipairs(PackSetup.selection()) do
+                    ticked = ticked or chosen == name
+                end
+            end
+        end)
+        return installed, ticked
+    end
+
     local renames = {}
     for _, name in ipairs(myOrder) do
         if theirs[name] == nil then
@@ -606,27 +750,35 @@ function module.describeModMismatch(theirsFull)
         local ours, room = mine[name], theirs[name]
         if renames[name] ~= nil then
             detail[#detail + 1] = string.format(
-                "'%s' is the same mod as the room's '%s', just a differently named folder"
-                .. " — rename your Mods/Packs folder to '%s' (and the line in load_order.txt).",
-                name, renames[name], renames[name])
+                "'%s' is called '%s' in the room. Give its folder in Mods/Packs that name, tick it again"
+                .. " and restart the game.", name, renames[name])
+        elseif room == nil and ours.shim == "hosted" then
+            detail[#detail + 1] = string.format(
+                "The room plays without '%s'. Its host has to tick it too, or you take your tick away. Then"
+                .. " restart the game.", name)
         elseif room == nil then
             detail[#detail + 1] = string.format(
-                "You have '%s' enabled and the room does not — disable it in load_order.txt.", name)
+                "The room plays without '%s', and here it runs by itself. Switch it off in Modlunky and restart"
+                .. " the game.", name)
         elseif ours.files ~= room.files then
             detail[#detail + 1] = string.format(
-                "'%s' is a different VERSION: yours has %d .lua files, the room's has %d.",
+                "'%s' is another version than the room's: %d .lua files here, %d there. All need the same one.",
                 name, ours.files, room.files)
         elseif ours.hash ~= room.hash then
             detail[#detail + 1] = string.format(
-                "'%s' has the same %d files but they are not the same files — one of you has"
-                .. " an edited or differently packaged build. Reinstall it from the same download.",
-                name, ours.files)
-        elseif ours.shim ~= room.shim then
+                "'%s' has other files than the room's. All of you, install it again from the same download.", name)
+        elseif ours.shim == room.shim then
+            -- (nothing differs here)
+        elseif ours.shim == "hosted" then
+            detail[#detail + 1] = byItself(name)
+        elseif room.shim == "hosted" then
+            local _, ticked = isHere(name) -- (a tick switches it off. This one was switched on again after that)
+            detail[#detail + 1] = string.format("'%s' runs by itself here. %s and restart the game.", name,
+                ticked and "Switch it off in Modlunky" or "Tick it under Modded Online in Playlunky's options")
+        else
             detail[#detail + 1] = string.format(
-                "'%s' is patched differently: yours is %s, the room's is %s. Modded Online"
-                .. " patches mods at launch and the patch only takes effect NEXT launch —"
-                .. " whoever is behind should start the game once more and rejoin.",
-                name, ours.shim, room.shim)
+                "'%s' was changed by the first Modded Online, here or in the room. Install it again, tick it"
+                .. " under Modded Online and restart the game.", name)
         end
     end
     for _, name in ipairs(theirOrder) do
@@ -635,9 +787,24 @@ function module.describeModMismatch(theirsFull)
             for _, to in pairs(renames) do
                 isRename = isRename or to == name
             end
-            if not isRename then
+            local installed, ticked = false, false
+            if not isRename and theirs[name].shim == "hosted" then
+                installed, ticked = isHere(name)
+            end
+            if isRename then
+                -- (said above)
+            elseif theirs[name].shim ~= "hosted" then
+                detail[#detail + 1] = byItself(name)
+            elseif ticked then
+                local host = rawget(_G, "ModHost")
+                local stopped = host ~= nil and host.faults ~= nil and host.faults[name] ~= nil
+                detail[#detail + 1] = string.format("The room plays '%s'. It is ticked here, but %s", name, stopped
+                    and "stopped with an error as the game started. The bottom line of the menu says which."
+                    or "does not run yet. Restart the game.")
+            else
                 detail[#detail + 1] = string.format(
-                    "The room has '%s' enabled and you do not — enable it in load_order.txt.", name)
+                    "The room plays '%s'%s tick it under Modded Online in Playlunky's options and restart the game.",
+                    name, installed and ". To play along," or ", which is not in your Mods/Packs. Install it,")
             end
         end
     end
@@ -670,7 +837,40 @@ function module.shimVersions()
     return #out > 0 and table.concat(out, ", ") or "none"
 end
 
---- Canonical hash of a pack's ENTIRE persisted save (Mods/Packs/<pack>/save.dat).
+--- What a pack has in its `save.dat` now. A hosted one has it here (src/saveShare.lua), and in a room it is the host's.
+--- @param packName string
+--- @return string?
+local function packSave(packName)
+    local share = rawget(_G, "SaveShare")
+    local text = type(share) == "table" and type(share.textOf) == "function" and share.textOf(packName) or nil
+    if text == nil then
+        local f = io.open("Mods/Packs/" .. packName .. "/save.dat", "r")
+        if f ~= nil then
+            text = f:read("*a")
+            f:close()
+        end
+    end
+    return text
+end
+
+--- `name=hash, ...` of every pack in play that has one, for the log's header.
+--- @param hashOf fun(packName: string): string # "none": it has none
+--- @return string
+local function hashesOf(hashOf)
+    local out = {}
+    pcall(function()
+        for _, name in ipairs((module.syncedScriptPacks())) do
+            local hash = hashOf(name)
+            if hash ~= "none" then
+                out[#out + 1] = name .. "=" .. hash
+            end
+        end
+    end)
+    table.sort(out)
+    return #out > 0 and table.concat(out, ", ") or "none"
+end
+
+--- Canonical hash of a pack's ENTIRE persisted save (`packSave`).
 ---
 --- Mods keep PROGRESS there — unlocks, achievements, tutorial flags — and a mod
 --- that branches on its own progress builds a different world on each machine.
@@ -686,13 +886,7 @@ end
 function module.packSaveHash(packName)
     local out = "none"
     pcall(function()
-        local f = io.open("Mods/Packs/" .. packName .. "/save.dat", "r")
-        if f == nil then
-            return
-        end
-        local data = f:read("*a")
-        f:close()
-        local parsed = NetJson.decode(data)
+        local parsed = NetJson.decode(packSave(packName) or "")
         if type(parsed) ~= "table" then
             return
         end
@@ -726,53 +920,20 @@ function module.packSaveHash(packName)
     return out
 end
 
---- Every enabled script pack's save hash (see packSaveHash), for the log header.
+--- Every script pack's save hash (see packSaveHash), for the log header. The hosted ones are the point of it. Until dev132
+--- they had one file for all of them, which stood there under our own pack's name.
 --- @return string
 function module.packSaveHashes()
-    local out = {}
-    pcall(function()
-        for rawLine in io.lines(LOAD_ORDER_PATH) do
-            local line = rawLine:gsub("^%s+", ""):gsub("%s+$", "")
-            if line ~= "" and line:sub(1, 2) ~= "--" then
-                local script = io.open("Mods/Packs/" .. line .. "/main.lua", "r")
-                if script ~= nil then
-                    script:close()
-                    local h = module.packSaveHash(line)
-                    if h ~= "none" then
-                        out[#out + 1] = line .. "=" .. h
-                    end
-                end
-            end
-        end
-    end)
-    table.sort(out)
-    return #out > 0 and table.concat(out, ", ") or "none"
+    return hashesOf(module.packSaveHash)
 end
 
---- Each enabled script pack's persisted-OPTIONS hash (see packOptionsHash), for
+--- Each script pack's persisted-OPTIONS hash (see packOptionsHash), for
 --- the desync log header. Two machines showing DIFFERENT hashes for the same pack
 --- have different mod settings — and a mod whose generator reads its own options
 --- will then build different worlds from the same seed.
 --- @return string
 function module.packOptionHashes()
-    local out = {}
-    pcall(function()
-        for rawLine in io.lines(LOAD_ORDER_PATH) do
-            local line = rawLine:gsub("^%s+", ""):gsub("%s+$", "")
-            if line ~= "" and line:sub(1, 2) ~= "--" then
-                local script = io.open("Mods/Packs/" .. line .. "/main.lua", "r")
-                if script ~= nil then
-                    script:close()
-                    local h = module.packOptionsHash(line)
-                    if h ~= "none" then
-                        out[#out + 1] = line .. "=" .. h
-                    end
-                end
-            end
-        end
-    end)
-    table.sort(out)
-    return #out > 0 and table.concat(out, ", ") or "none"
+    return hashesOf(module.packOptionsHash)
 end
 
 -- -------------------------------------------------------------- config
@@ -842,8 +1003,8 @@ function module.saveConfig()
     end
 end
 
---- A hash of a pack's PERSISTED OPTIONS (Playlunky writes each pack's script
---- options to `<pack>/save.dat`, e.g. `{"options":{...}}`). Mod options can feed
+--- A hash of a pack's PERSISTED OPTIONS (most packs keep their script
+--- options in their `save.dat`, e.g. `{"options":{...}}`). Mod options can feed
 --- LEVEL GENERATION — the HD mod's own Lua generator reads
 --- `hd_debug_scripted_levelgen_disable`, `hd_og_cursepot_enable` and others to pick
 --- ROOM POOLS — so two players with different settings build different worlds from
@@ -854,13 +1015,7 @@ end
 function module.packOptionsHash(packName)
     local out = "none"
     pcall(function()
-        local f = io.open("Mods/Packs/" .. packName .. "/save.dat", "r")
-        if f == nil then
-            return
-        end
-        local data = f:read("*a")
-        f:close()
-        local parsed = NetJson.decode(data)
+        local parsed = NetJson.decode(packSave(packName) or "")
         if type(parsed) ~= "table" or type(parsed.options) ~= "table" then
             return
         end
@@ -893,51 +1048,148 @@ function module.packOptionsHash(packName)
 end
 
 -- -------------------------------------------------------------- transport
+--
+-- One socket of our own that sends and hears: Overlunky's `UdpServer`, for scripts since Playlunky
+-- 0.18.0. A router takes that for a connection from the inside and lets the relay's answers in.
+--
+-- Until dev132 there was only `udp_send`, which takes a new socket for each datagram, and
+-- `udp_listen`, a thread on a port. To get past a router that needed a program with a socket of its
+-- own (client_bridge.py), and that needed Python. It is still here for a Playlunky that is
+-- older, for a relay with an IPv6 address only, and for `useBridge`.
+--
+-- While a level loads nobody reads. What comes in waits in the system, 64 KB of it on Windows,
+-- and the rest is lost. Everything that matters is said again: events by the relay, inputs when we
+-- ask for them (requestFill).
+
+local WOULD_BLOCK = 10035      -- Winsock's: nothing there. Any other error is about one datagram
+local READS_A_FRAME = 4096
+local FAULTS_A_FRAME = 100
+
+-- What a connection that never came up can say, by the socket's last error.
+local SOCKET_FAULTS = {
+    [10013] = "a firewall does not let the game out",
+    [10051] = "no way to it from this PC. Are you online?",
+    [10054] = "no server runs there",
+    [10065] = "no way to it from this PC. Are you online?",
+}
 
 -- the local client_bridge.py listens here and relays to the real server
 local BRIDGE_PORT = 26011
 local BRIDGE_SCRIPT = PackPathWin("server/client_bridge.py")
 local TEST_PLAYER_SCRIPT = PackPathWin("server/fake_player.py")
 
--- Default public matchmaking server for "Randoms" (quick match). Open public
--- rooms live here; picking a mod finds one (or opens a new one). It's a remote
--- host, so matchmaking routes through the bridge like joining a friend. Run
--- this server with `py server.py --dedicated` so it stays up between sessions.
+-- The official relay: MATCHMAKING, and OFFICIAL under HOST and JOIN. HOSTING.md says how one is set up.
 local PUBLIC_HOST = "129.213.14.228"
 local PUBLIC_PORT = 26000
 
---- Where this session's traffic goes and which listen port the hello
---- declares (0 = relay mode: server replies to the observed source).
---- @type { host: string, port: integer, helloPort: integer }?
+--- Which way this session's datagrams go (routeTo). `at`: "ip:port" of the relay, by our own socket.
+--- Without it `udp_send` to host and port, which is the bridge for a relay elsewhere. `helloPort`: where
+--- we are heard, for the hello. 0: the relay answers to where it came from.
+--- @type { host: string, port: integer, helloPort: integer, at: string? }?
 local route = nil
 
---- The address of the REAL server, which is not always where `route` points: a
---- remote server is reached through the local bridge, so `route` is 127.0.0.1.
---- The test player is its own process with its own socket, so it dials the real
---- server directly (it declares relay mode, so it needs no port forward either).
+--- The relay itself, which is not where `route` points when the bridge is in between. The test
+--- players go there straight: each is a program with a socket of its own.
 --- @type { host: string, port: integer }?
 local serverEndpoint = nil
 
-local function defaultRoute()
-    if module.config.relayMode then
-        return { host = "127.0.0.1", port = BRIDGE_PORT, helloPort = 0 }
+--- A test's bad connection (mo_late.on: InputSync, latePart), for `ms`. "both": nothing gets
+--- through. "up": nothing goes out. "wait": nothing goes out either, and what comes in waits,
+--- as in a game that hangs.
+--- @param ms integer
+--- @param way "both"|"up"|"wait"
+function module.cutWire(ms, way)
+    module.cut = { til = nowMs() + ms, way = way }
+end
+
+--- @param way string
+--- @return boolean
+function module.isCut(way)
+    local cut = module.cut
+    if cut ~= nil and nowMs() >= cut.til then
+        module.cut, cut = nil, nil
     end
-    return {
-        host = module.config.serverHost,
-        port = module.config.serverPort,
-        helloPort = module.config.listenPort,
-    }
+    return cut ~= nil and (way == "out" or way == cut.way)
 end
 
 --- @param msg table
 local function sendToServer(msg)
+    if route == nil or module.isCut("out") then
+        return
+    end
     msg.room = module.room
     msg.cid = cid
-    local r = route or defaultRoute()
-    udp_send(r.host, r.port, NetJson.encode(msg))
+    -- Which connection says it: what is still under way from the one before is nothing then. Not with
+    -- the inputs and checks, of which there are many. They have the run's number, and who has a new
+    -- connection is out of that run. A ping has a rule of its own (see where it is sent).
+    if msg.t ~= "state" and msg.t ~= "world" and msg.t ~= "ping" then
+        msg.h = module.connectionId
+    end
+    local data = NetJson.encode(msg)
+    if own == nil then
+        udp_send(route.host, route.port, data)
+        return
+    end
+    local ok, sent = pcall(function() return own.socket:send(data, own.to) end)
+    if not ok or sent < 0 then
+        own.fault = ok and own.socket:last_error() or sent
+    end
 end
 
+--- One datagram of our own socket. Only the relay's: anybody can send something to a port.
+--- @param data string
+--- @param from string # "ip:port"
+local function hear(data, from)
+    if own ~= nil and from == own.to then
+        rxQueue[#rxQueue + 1] = data
+    end
+end
+
+--- What has come in since the last frame.
+local function pump()
+    local faults = 0
+    for _ = 1, own ~= nil and READS_A_FRAME or 0 do
+        if own.socket:read(hear) < 0 then
+            local fault = own.socket:last_error()
+            if fault == WOULD_BLOCK then
+                return
+            end
+            own.fault, faults = fault, faults + 1
+            if faults >= FAULTS_A_FRAME then
+                return
+            end
+        end
+    end
+end
+
+--- Has this Playlunky got sockets for us? (0.17 knows the name `UdpServer` and cannot make one.)
+--- @return boolean
+function module.hasOwnSockets()
+    if module.ownSockets == nil then
+        module.ownSockets = pcall(function() UdpServer:new("127.0.0.1", 0):close() end)
+    end
+    return module.ownSockets
+end
+
+--- For the connection that begins now, a new one each time: what is still on its way to the one before
+--- goes with that. (It stays open until then, so that what `leave` says gets out.)
+--- @return boolean
 local function openSocket()
+    if own ~= nil then
+        pcall(function() own.socket:close() end)
+        own = nil
+    end
+    if route.at ~= nil then
+        local ok, socket = pcall(function() return UdpServer:new("0.0.0.0", 0) end)
+        if not ok or not socket:is_open() then
+            module.lastError = "Could not open a UDP port"
+            errorf("no UDP port for this game: %s", tostring(ok and socket:last_error() or socket))
+            return false
+        end
+        own = { socket = socket, to = route.at }
+        connectNote("to %s:%d by a socket of our own, %s -> %s", route.host, route.port, socket:address(), own.to)
+        return true
+    end
     if udpHandle ~= nil then
         return true
     end
@@ -950,7 +1202,9 @@ local function openSocket()
         local port = base + offset
         local ok, handleOrErr = pcall(udp_listen, "0.0.0.0", port, function(data)
             -- may be invoked outside the game update loop: only queue, never touch game state
-            rxQueue[#rxQueue + 1] = data
+            if own == nil then
+                rxQueue[#rxQueue + 1] = data
+            end
         end)
         if ok then
             udpHandle = handleOrErr
@@ -1018,13 +1272,22 @@ function module.onWorldKind(kind, handler)
     worldKindHandlers[kind] = handler
 end
 
+--- A rollback is replaying frames already played (src/rollback.lua): whatever they
+--- had to say went out the first time round. Nothing is sent from inside a replay. A game
+--- that catches up (Rollback.forward) plays its frames for the first time.
+--- @return boolean
+local function replaying()
+    local rb = rawget(_G, "Rollback")
+    return rb ~= nil and rb.resimulating == true and rb.forwarding ~= true
+end
+
 --- Send an unreliable authoritative-world datagram (host's game only).
 --- @param data table
 function module.sendWorld(data)
-    if not module.isActive() then
+    if not module.isActive() or replaying() then
         return
     end
-    sendToServer({ t = "world", d = data })
+    sendToServer({ t = "world", d = data, epoch = module.inputEpoch })
 end
 
 --- The network slot whose game is the authoritative world simulation.
@@ -1046,24 +1309,31 @@ end
 --- @param kind string
 --- @param payload any
 function module.sendEvent(kind, payload)
-    if not module.isActive() then
+    if not module.isActive() or replaying() then
         return
     end
-    pendingOut[nextCseq] = { msg = { t = "event", cseq = nextCseq, k = kind, p = payload }, sentAt = 0 }
+    -- Stamp at creation. A resend after a restart still belongs to the old run.
+    pendingOut[nextCseq] = { msg = { t = "event", cseq = nextCseq, k = kind, p = payload,
+        epoch = module.inputEpoch }, sentAt = 0 }
     nextCseq = nextCseq + 1
 end
 
 --- Put every reliable event that is due on the wire now: the ones never sent, and
 --- the ones whose last send is RESEND_MS old. The GUI-frame tick does this; a caller
 --- about to block on a screen load does it too, for an event that must not wait out
---- the load (eventSync's fold-in).
+--- the load (Joins.send).
 ---
 --- ASCENDING cseq, never pairs(): the server takes our reliable events in strict
 --- order and will not apply one that leaves a gap, so sending them in Lua's hash
 --- order routinely put the later one on the wire first and made the server wait (and
 --- us re-send) for no reason. `next` first: in the steady state nothing is pending.
+---
+--- At most EVENTS_AHEAD at a time (dev132). Those behind one that got lost are dropped by the
+--- server and all sent again, and a large save is hundreds of them.
 --- @param now number? # ms, as nowMs() gives it
-function module.flushEvents(now)
+--- @param again boolean? # those sent a moment ago, too: before a load nothing can be sent again
+module.EVENTS_AHEAD = 64
+function module.flushEvents(now, again)
     if next(pendingOut) == nil then
         return
     end
@@ -1073,9 +1343,9 @@ function module.flushEvents(now)
         waiting[#waiting + 1] = cseq
     end
     table.sort(waiting)
-    for _, cseq in ipairs(waiting) do
-        local pending = pendingOut[cseq]
-        if pending ~= nil and now - pending.sentAt >= RESEND_MS then
+    for i = 1, math.min(#waiting, module.EVENTS_AHEAD) do
+        local pending = pendingOut[waiting[i]]
+        if pending ~= nil and (again or now - pending.sentAt >= RESEND_MS) then
             pending.sentAt = now
             sendToServer(pending.msg)
         end
@@ -1094,17 +1364,33 @@ end
 ---
 --- Cheap and idempotent (one small datagram, throttled), and the grace it buys
 --- ends the moment we send an input again.
-function module.sendLoadingNotice()
-    if not module.isInRun() then
-        return
+---
+--- Out of a run as well, since dev133: a machine that needs long for the camp was put out of the room, or of a run
+--- that had begun meanwhile. No input ends that grace, but our next heartbeat does, or whatever else says by our clock (`at`)
+--- that it is from after the load. An older relay does not know that, and would wait for us as for one that loads a floor. The camp is no
+--- floor of a run either: we leave for it, or a run has begun while we were on our way there.
+--- @param last boolean? # the last word before the engine blocks: an input that was sent before it and
+---   arrives after it does not end that grace (dev131). Twice, for there is no other
+function module.sendLoadingNotice(last)
+    local msg = { t = "loading", at = nowMs(), b = last and 1 or nil }
+    local screen, inRun = get_local_state().screen_next, module.isInRun()
+    if not inRun or screen == SCREEN.CAMP then
+        if last and not module.isServer() and module.isActive()
+            and (module.versionNumber(module.serverVersion) or 0) >= 1000037 then
+            msg.o = screen
+        elseif not inRun then
+            return
+        end
     end
-    sendToServer({ t = "loading" })
+    for _ = 1, last and 2 or 1 do
+        sendToServer(msg)
+    end
 end
 
 --- Send unreliable, latest-wins player state (position etc).
 --- @param data table
 function module.sendState(data)
-    if not module.isActive() then
+    if not module.isActive() or replaying() then
         return
     end
     sendToServer({ t = "state", d = data })
@@ -1175,7 +1461,7 @@ module.underWine = underWine
 --
 -- Under Proton `where` finds nothing at all up to Proton 9: Wine's is a stub that
 -- prints nothing until Wine 10. So a Python installed inside the game's prefix,
--- exactly as the Linux notes in the README say, was still "not installed". A
+-- exactly as HOSTING.md says for Linux, was still "not installed". A
 -- Windows install with "Add python.exe to PATH" left unticked is an install too.
 -- Each place is checked with io.open: nothing is run.
 local PYTHON_MINORS = { 15, 14, 13, 12, 11, 10, 9, 8 }
@@ -1359,9 +1645,9 @@ function module.requirePython(what)
     end
     local wine = underWine()
     if wine then
-        module.lastError = "Python for Windows is required inside Proton — see the README"
+        module.lastError = "That needs Python for Windows inside Proton — see HOSTING.md"
     else
-        module.lastError = "Python is required — see the page that just opened"
+        module.lastError = "That needs Python — see the page that just opened"
     end
     if not pythonNoticeShown then
         pythonNoticeShown = true
@@ -1369,8 +1655,8 @@ function module.requirePython(what)
             -- There, and broken: the message is what it said, not "install it".
             module.lastError = "Python is in the Proton prefix but does not run — see the log"
             errorf("Python for Windows is in Spelunky 2's Proton prefix, but it does not run,"
-                .. " so %s cannot start: %s. Reinstall it into the prefix (README.md,"
-                .. " \"Playing on Linux\"), or unpack the embeddable package to"
+                .. " so %s cannot start: %s. Reinstall it into the prefix (HOSTING.md,"
+                .. " \"On your own PC\"), or unpack the embeddable package to"
                 .. " drive_c/Python313.", what, table.concat(pythonRejected, "; "))
             pcall(toast, "Python is in the Proton prefix but does not run — see the log")
         elseif wine then
@@ -1380,14 +1666,14 @@ function module.requirePython(what)
                 .. "%s cannot start. The game runs as a Windows program under Proton and "
                 .. "cannot use Linux's python3. Install the Windows Python from %s into the "
                 .. "prefix, e.g. protontricks-launch --appid 418530 python-3.13.x-amd64.exe, "
-                .. "then restart Spelunky 2. README.md, \"Playing on Linux\", has the steps.",
+                .. "then restart Spelunky 2. HOSTING.md, \"On your own PC\", has the steps, and an easier way.",
                 what, PYTHON_DOWNLOAD_URL)
-            pcall(toast, "Python for Windows is needed inside Proton — see README.md")
+            pcall(toast, "Python for Windows is needed inside Proton for that — see HOSTING.md")
         else
-            errorf("Python is not installed, so %s cannot start. Modded Online's server, "
-                .. "bridge and test players are Python scripts. Install Python from %s "
-                .. "(tick \"Add python.exe to PATH\"), then restart Spelunky 2.", what, PYTHON_DOWNLOAD_URL)
-            pcall(toast, "Python is required to play online — opening the download page")
+            errorf("Python is not installed, so %s cannot start. It is a Python script. Install Python "
+                .. "from %s (tick \"Add python.exe to PATH\"), then restart Spelunky 2. Matchmaking, "
+                .. "joining, and hosting on the official server work without it.", what, PYTHON_DOWNLOAD_URL)
+            pcall(toast, "Python is needed for that — opening the download page")
         end
         pcall(function()
             os.execute(string.format('start "" "%s"', PYTHON_DOWNLOAD_URL))
@@ -1532,7 +1818,8 @@ end
 
 --- Launch the bundled server in a background window. Safe to call when a
 --- server is already running (the second instance notices and exits).
-function module.launchLocalServer()
+--- @param port integer? # none: the one under SERVER PORT
+function module.launchLocalServer(port)
     local py = module.requirePython("the game server")
     if py == nil then
         return false
@@ -1550,10 +1837,14 @@ function module.launchLocalServer()
         -- was exactly this). Killing it first makes the running server always the
         -- shipped one. Matches by our own window title, so a `--dedicated` server
         -- someone started by hand in their own console is untouched.
-        os.execute('taskkill /F /FI "WINDOWTITLE eq Modded Online Server*" >nul 2>&1')
-        pcall(os.remove, PackPath("server/server.out"))
-        local command = helperCommand("Modded Online Server", py, SERVER_SCRIPT, "--verbose",
-            "server/server.out")
+        -- Not the one that others still play on, though (dev131): we started it a while ago, and
+        -- left their room.
+        if not module.leftServerOn then
+            os.execute('taskkill /F /FI "WINDOWTITLE eq Modded Online Server*" >nul 2>&1')
+            pcall(os.remove, PackPath("server/server.out"))
+        end
+        local command = helperCommand("Modded Online Server", py, SERVER_SCRIPT,
+            string.format("--verbose --port %d", port or module.config.serverPort), "server/server.out")
         connectNote("starting the server: %s", command)
         os.execute(command)
     end)
@@ -1598,6 +1889,13 @@ function module.launchBridge(host, port)
     return ok
 end
 
+--- How many stand-ins SETTINGS > TEST PLAYERS asks for. None in a released build, which has no such row: the setting is
+--- kept, so whoever had it on in a test build would bring strangers into every room.
+--- @return integer
+function module.testPlayers()
+    return IsRelease() and 0 or math.floor(tonumber(module.config.testPlayer) or 0)
+end
+
 --- TESTING AID: put stand-in players in this room so the mod's multiplayer paths
 --- can be exercised without other people. Each is a REAL client — its own
 --- process, its own socket, a real slot on the real server — so the roster, the
@@ -1611,7 +1909,7 @@ end
 --- server's pushes over and scramble slot assignment (see inputSync's roster
 --- guard). Each gets its own ephemeral port for the same reason.
 function module.launchTestPlayer()
-    local count = math.floor(tonumber(module.config.testPlayer) or 0)
+    local count = module.testPlayers()
     if count > MAX_TEST_PLAYERS then
         count = MAX_TEST_PLAYERS
     end
@@ -1675,14 +1973,24 @@ function module.stopTestPlayers()
 end
 
 --- Close background helpers this session started (server/bridge windows).
-local function stopLaunchedProcesses()
+--- @param others boolean # somebody is still in the room that we leave, and plays on (dev131). Our
+---   server is theirs then. It ends by itself with its last room.
+local function stopLaunchedProcesses(others)
     module.stopTestPlayers()
     if launchedServer then
         launchedServer = false
-        pcall(function()
-            os.execute('taskkill /F /FI "WINDOWTITLE eq Modded Online Server*" >nul 2>&1')
-        end)
-        dbg("local server stopped")
+        if others then
+            module.leftServerOn = true
+            pcall(toast, "The others play on. Their server runs on this PC")
+        end
+        if module.leftServerOn then
+            dbg("local server left running for the others")
+        else
+            pcall(function()
+                os.execute('taskkill /F /FI "WINDOWTITLE eq Modded Online Server*" >nul 2>&1')
+            end)
+            dbg("local server stopped")
+        end
     end
     if launchedBridge then
         launchedBridge = false
@@ -1692,80 +2000,82 @@ local function stopLaunchedProcesses()
     end
 end
 
---- Host a new room.
----   * Server IP is this machine (127.0.0.1 / empty): the bundled server is
----     started automatically and we talk to it directly (the connect retries
----     cover its boot time).
----   * Server IP is ANOTHER machine (a LAN box, or a server you run on your
----     desktop/a VPS): we go through the client bridge — exactly like joining a
----     friend's room — so the server's replies get back to us with no inbound
----     port forward on THIS machine. Start server.py on that machine yourself.
----   * relayMode: talk through a MANUALLY started bridge (advanced).
-function module.hostGame()
-    local target = (module.config.serverHost or ""):gsub("%s", "")
-    -- the real server, whichever way our own traffic gets there (see serverEndpoint)
-    serverEndpoint = { host = target ~= "" and target or "127.0.0.1",
-                       port = module.config.serverPort }
-    if module.config.relayMode then
-        route = defaultRoute()
-    elseif target == "" or isLocalAddress(target) then
-        route = {
-            host = target ~= "" and target or "127.0.0.1",
-            port = module.config.serverPort,
-            helloPort = module.config.listenPort,
-        }
-        if not module.launchLocalServer() then
-            return -- no Python: requirePython has already explained why
-        end
-    else
-        if not module.launchBridge(target, module.config.serverPort) then
-            return
-        end
-        route = { host = "127.0.0.1", port = BRIDGE_PORT, helloPort = 0 }
+--- An address as somebody typed it, with its port or without. Nothing is this PC. A full stop does for the
+--- colon, which many keyboards have on a key that the menu reads as one: no address and no name ends in digits like that.
+--- @param host string?
+--- @return string, integer
+local function typed(host)
+    local bare = (host or ""):gsub("%s", "")
+    local name, port = bare:match("^([^:]+):(%d+)$") -- (an IPv6 address has more than one colon)
+    if bare:find("^%d+%.%d+%.%d+%.%d+%.%d+$") or bare:find("^[^:]*%a[^:]*%.%d+$") then
+        name, port = bare:match("^(.+)%.(%d+)$")
     end
-    module.connect({ t = "create" })
+    port = math.tointeger(tonumber(port))
+    bare = name or bare
+    return bare ~= "" and bare or "127.0.0.1",
+        port ~= nil and port > 0 and port < 65536 and port or module.config.serverPort
 end
 
---- Join a friend's room: their address plus the room code. Non-local
---- addresses automatically go through the client bridge (no port
---- forwarding needed on this machine).
---- @param roomCode string
-function module.joinGame(roomCode)
-    local target = (module.config.joinHost or ""):gsub("%s", "")
-    serverEndpoint = { host = target ~= "" and target or module.config.serverHost,
-                       port = module.config.serverPort }
-    if target == "" or isLocalAddress(target) then
-        -- same machine / LAN testing: connect directly
-        route = {
-            host = target ~= "" and target or module.config.serverHost,
-            port = module.config.serverPort,
-            helloPort = module.config.listenPort,
-        }
-    else
-        if not module.launchBridge(target, module.config.serverPort) then
-            return
-        end
-        route = { host = "127.0.0.1", port = BRIDGE_PORT, helloPort = 0 }
-    end
-    module.room = roomCode:upper():gsub("%s", "")
-    module.connect({ t = "join" })
-end
+local NOBODY_THERE = "Found no server called %s. Are you online?"
 
---- Point this session at the public matchmaking server. It's a remote host, so
---- traffic goes through the bridge (like joining a friend) — no inbound port
---- forward needed on this machine.
---- @return boolean # false when the bridge could not start (no Python)
-local function routeToPublic()
-    serverEndpoint = { host = PUBLIC_HOST, port = PUBLIC_PORT }
-    if isLocalAddress(PUBLIC_HOST) then
-        route = { host = PUBLIC_HOST, port = PUBLIC_PORT, helloPort = module.config.listenPort }
+--- Find the way to the relay at `host`: by a socket of our own, or how it was before (see "transport").
+--- A name is looked up here, once for the whole session. On the way back into a room after the line
+--- was down there may be nobody to ask.
+--- @param host string
+--- @param port integer
+--- @return boolean # false: there is none, and lastError says why
+local function routeTo(host, port)
+    route, serverEndpoint = nil, { host = host, port = port }
+    if not module.config.useBridge and not host:find(":", 1, true) and module.hasOwnSockets() then
+        local found, at = pcall(function() return UdpServer:new(host, 0):address() end)
+        local ip = found and tostring(at):match("^(%d+%.%d+%.%d+%.%d+):%d+$") or nil
+        if ip ~= nil then
+            route = { host = host, port = port, helloPort = 0, at = string.format("%s:%d", ip, port) }
+            return true
+        end
+        connectNote("no IPv4 address for %s: %s", host, tostring(at))
+        if module.isServer() or detectPython() == nil then
+            module.lastError = NOBODY_THERE:format(host)
+            return false
+        end -- (else it may have one for IPv6, and the bridge goes there too)
+    end
+    if isLocalAddress(host) or module.isServer() then
+        route = { host = host, port = port, helloPort = module.config.listenPort }
         return true
     end
-    if not module.launchBridge(PUBLIC_HOST, PUBLIC_PORT) then
+    if not module.hasOwnSockets() and detectPython() == nil then
+        module.lastError = "This Playlunky is too old to play online. Get 0.18.0 or newer"
+        errorf("%s (or Python, and it works as in older versions of Modded Online)", module.lastError)
         return false
     end
-    route = { host = "127.0.0.1", port = BRIDGE_PORT, helloPort = 0 }
+    if not module.launchBridge(host, port) then
+        return false -- (requirePython or helperPresent has said why)
+    end
+    route = { host = "127.0.0.1", port = BRIDGE_PORT, helloPort = 0, bridged = true }
     return true
+end
+
+--- Host a new room on the server that is typed in. If that is this PC (127.0.0.1, or nothing), its
+--- server is started first, and the hello is said again until it is up. Anywhere else somebody has to
+--- run server.py.
+function module.hostGame()
+    local target, port = typed(module.config.serverHost)
+    if isLocalAddress(target) and not module.launchLocalServer(port) then
+        return -- no Python: requirePython has already explained why
+    end
+    if routeTo(target, port) then
+        module.connect({ t = "create" })
+    end
+end
+
+--- Join a friend's room: their server's address (none: the one under HOST) plus the room code.
+--- @param roomCode string
+function module.joinGame(roomCode)
+    local theirs = (module.config.joinHost or ""):find("%S") ~= nil
+    if routeTo(typed(theirs and module.config.joinHost or module.config.serverHost)) then
+        module.room = roomCode:upper():gsub("%s", "")
+        module.connect({ t = "join" })
+    end
 end
 
 --- Matchmaking: connect to the public server and ask for an open room with our
@@ -1778,8 +2088,8 @@ end
 ---   `no_unstarted_game` if none (the Start Queue probe); "started" = drop into a
 ---   game already in progress (late-join).
 function module.matchmake(mode)
-    if not routeToPublic() then
-        return -- no Python for the bridge; requirePython has already said so
+    if not routeTo(PUBLIC_HOST, PUBLIC_PORT) then
+        return
     end
     module.room = nil -- the server assigns/creates the room and returns its code
     local hello = { t = "matchmake" }
@@ -1793,13 +2103,80 @@ end
 
 --- Host a room on the public server — no need to run your own. The room is
 --- PRIVATE (code-only) just like dedicated hosting: matchmaking never hands it
---- out. Share the code with friends, who join via Join -> Friend -> Official.
+--- out. Share the code with friends, who join it under JOIN -> OFFICIAL SERVER.
 function module.hostOfficial()
-    if not routeToPublic() then
+    if not routeTo(PUBLIC_HOST, PUBLIC_PORT) then
         return
     end
     module.room = nil
     module.connect({ t = "create" })
+end
+
+--- Server mode: is the game far enough into its boot to open a room? Not on the logo,
+--- intro or title screens: reaching the title inside a session is how a player says
+--- they are leaving (onScreenChange), and room EVVR's server, connected on the title,
+--- left its own room twice on the way to the main menu.
+--- @return boolean
+function module.serverScreenReady()
+    local ready = false
+    pcall(function()
+        local st = get_local_state()
+        ready = st ~= nil and st.screen ~= nil and st.screen >= SCREEN.MENU
+    end)
+    return ready
+end
+
+--- Is the player at the main menu or the title, with no load under way?
+--- @return boolean
+function module.atTheMenu()
+    local there = false
+    pcall(function()
+        local st = get_local_state()
+        there = st.loading == FADE.NONE and (st.screen == SCREEN.MENU or st.screen == SCREEN.TITLE)
+    end)
+    return there
+end
+
+--- Two games with one id (a copied pack folder): the relay says the room is in use as long
+--- as the other one is there. The one it says so to so many times in a row is a new server.
+module.serverIdRefused = 0
+module.SERVER_ID_TRIES = 4
+
+--- The simulation server's id: this launch's, else the pack folder's, else a new one.
+--- @param now string? # the id in use
+--- @return string
+function module.serverId(now)
+    if module.serverIdRefused < module.SERVER_ID_TRIES then
+        return now or keptId(SERVER_ID_FILE)
+    end
+    module.serverIdRefused = 0
+    return keptId(SERVER_ID_FILE, nil, true)
+end
+
+--- A player's id: this launch's, else the pack folder's, else a new one. The second line of the
+--- file is a mark of this computer. In a pack folder that somebody passed on, the id is still
+--- theirs, and the relay would take the two of them for one player.
+--- @param now string? # the id in use
+--- @return string
+function module.playerId(now)
+    local computer = ""
+    pcall(function()
+        computer = (os.getenv("COMPUTERNAME") or "") .. "/" .. (os.getenv("USERNAME") or os.getenv("USER") or "")
+    end)
+    return now or keptId(PLAYER_ID_FILE, djb2(computer))
+end
+
+--- Server mode: open this game's room on the server in config.json. Never launches
+--- a server or a bridge: an unattended machine runs its server itself
+--- (`py server.py --dedicated`), and a simulation server has no router to get past.
+function module.serveRoom()
+    if not routeTo(typed(module.config.serverHost)) then
+        return
+    end
+    module.room = nil
+    cid = module.serverId(cid)
+    local code = module.serverMode ~= nil and module.serverMode.code or nil
+    module.connect({ t = "create", sim = 1, code = code })
 end
 
 --- Join a friend's room on the public server by code alone — the server
@@ -1808,38 +2185,114 @@ end
 --- matchmaking room whose code they shared.
 --- @param roomCode string
 function module.joinOfficial(roomCode)
-    if not routeToPublic() then
+    if not routeTo(PUBLIC_HOST, PUBLIC_PORT) then
         return
     end
     module.room = roomCode:upper():gsub("%s", "")
     module.connect({ t = "join" })
 end
 
+--- A file in this game's pack folder that keeps the whole room from something every game has
+--- to offer. Read whenever a room is made or joined. `mo_nodice.on`: each game keeps its own
+--- random streams, as before dev120. `mo_notake.on`: no game takes another's spelunkers, as
+--- before dev121. `mo_noworld.on`: what differs in the rest of the world is only written down,
+--- as before dev123. `mo_noback.on`: a server that is out of a run waits for the next, as before
+--- dev125.
+--- @param name string
+--- @return boolean
+function module.declines(name)
+    local ok, f = pcall(io.open, PackPath(name), "r")
+    if ok and f ~= nil then
+        f:close()
+        return true
+    end
+    return false
+end
+
+--- The port the relay is to answer to. 0: to where our datagrams come from. Straight to a relay on this
+--- PC without a socket of our own it is the port we ACTUALLY bound, which may differ from config if
+--- another instance took the default.
+--- @return integer
+local function replyPort()
+    return (route.helloPort == 0) and 0 or (boundPort or module.config.listenPort)
+end
+
+--- How far the hosted mods' count of frames is here (src/determinism.lua), or nil if none is hosted. The relay
+--- names one for every game by the highest, as a run begins.
+--- @return integer?
+local function modsClock()
+    local n = Determinism ~= nil and Determinism.clockNow ~= nil and Determinism.clockNow() or nil
+    return n ~= nil and math.min(n, 0x7FFFFFFF) or nil -- (the relay takes no more than that)
+end
+
+--- Which connection this is, `<launch of this game>-<number>`: the same one's hello sent again, or
+--- a new one, which ends the one before it (dev131, a simulation server's since dev125).
+--- @return string
+local function newConnection()
+    module.launchId = module.launchId or newId():sub(1, 12)
+    module.connections = (module.connections or 0) + 1
+    module.connectionId = module.launchId .. "-" .. module.connections
+    return module.connectionId
+end
+
 --- @param helloMsg table
-function module.connect(helloMsg)
-    if not openSocket() then
+--- @param again { inRun: boolean, atMenu: boolean }? # back into the room we were in (see rejoin)
+function module.connect(helloMsg, again)
+    if route == nil and not routeTo(typed(module.config.serverHost)) or not openSocket() then
         module.phase = PHASE.ERROR
         return
     end
-    cid = cid or newCid()
+    cid = cid or module.playerId()
     resetChannel()
     module.lastError = nil
     module.lastErrorCode = nil
-    -- initial guess (the server's lobby broadcast confirms it): only matchmaking
-    -- opens/joins a public room; hosting and joining-by-code are private.
-    module.roomPublic = (helloMsg.t == "matchmake")
+    module.rejoining, module.backFromRun, module.ending, module.lobbyN = again, nil, nil, nil
+    module.runHostSlot = 0 -- of a run in another room, or of one that is over for us
+    if again == nil then
+        -- initial guess (the server's lobby broadcast confirms it): only matchmaking
+        -- opens/joins a public room; hosting and joining-by-code are private.
+        module.roomPublic = (helloMsg.t == "matchmake")
+        if EventSync ~= nil then
+            EventSync.newRoom()
+        end
+    end
     module.phase = PHASE.CONNECTING
     module.refreshSteamName() -- use the current Steam persona name for this run
     helloMsg.name = module.config.playerName
-    -- helloPort 0 tells the server to reply to the observed source address
-    -- (the bridge's NAT mapping) instead of pushing to a forwarded port; a
-    -- direct route declares the port we ACTUALLY bound (openSocket ran above),
-    -- which may differ from config if another instance took the default.
-    local r = route or defaultRoute()
-    helloMsg.port = (r.helloPort == 0) and 0 or (boundPort or module.config.listenPort)
+    helloMsg.port = replyPort()
     helloMsg.mod = meta.name
     helloMsg.modv = meta.version .. " + " .. loadOrderSignature()
     helloMsg.pv = PROTOCOL_VERSION
+    helloMsg.inputv = 1 -- understands run-scoped input packets and a three-frame buffer
+    helloMsg.floorv = 1 -- can hold a transition for the simulation game's next floor
+    helloMsg.gearv = 1 -- supports transferred equipment and conditions at that door
+    helloMsg.supplyv = 1 -- takes the simulation game's count of bombs and ropes in a level
+    helloMsg.healthv = 1 -- and of health, where health is all that differs
+    helloMsg.goldv = 1 -- and of everyone's gold
+    -- can take another game's spelunkers on an exact frame, and give its own
+    helloMsg.takev = not module.declines("mo_notake.on") and 2 or nil
+    helloMsg.worldv = not module.declines("mo_noworld.on") and 2 or nil -- puts the rest of the world right too
+    helloMsg.dicev = not module.declines("mo_nodice.on") and 1 or nil -- sets the engine's random streams each frame
+    -- lets the simulation server back into a run at a later floor (src/serverReturn.lua)
+    helloMsg.backv = not module.declines("mo_noback.on") and 1 or nil
+    -- knows that the relay may decide a late player's input, its own too (InputSync, module.cover)
+    helloMsg.coverv = not module.declines("mo_nocover.on") and 1 or nil
+    -- lets players come into a run at a door, and can come into one (src/joins.lua): it gets there
+    -- after the others, and has to catch up
+    helloMsg.joinv = not module.declines("mo_nojoin.on") and InputSync ~= nil and InputSync.coverable()
+        and 1 or nil
+    -- How far this game goes along with the relay's referee (server/referee.py): 1, it says what
+    -- that needs to compare the games of a run, its own view of the next floor at every door. 2, it
+    -- goes by what comes of it where no simulation server's game decides. 3, it also puts another
+    -- player's game right, or takes from it, when that says so.
+    helloMsg.refv = 3
+    helloMsg.loadv = 1 -- says of every screen that it loads it, not only in a run (sendLoadingNotice)
+    helloMsg.clk = modsClock()
+    helloMsg.h = newConnection()
+    module.inputEpoch, module.otherRun, module.pingSample, module.serverVersion = nil, nil, nil, nil
+    if Joins ~= nil then
+        Joins.reset() -- (nor are we on our way into the run that the connection before was let into)
+    end
     lastRxMs = nowMs()
     -- the hello is resent while CONNECTING: it covers a lost datagram AND
     -- the boot time of an auto-launched local server
@@ -1848,6 +2301,32 @@ function module.connect(helloMsg)
     connectStartMs = nowMs()
     sendToServer(helloMsg)
     module.saveConfig()
+end
+
+--- This connection is over, and nobody left: the relay was started again, or it heard nothing of
+--- us for too long, or we of it. Until dev130 we stood still for half a minute and the session was
+--- gone. Now into the same room again, with the same id, for as long as our place there is kept.
+--- Who was in the run waits in the camp (eventSync's pollSessionAlive), and comes in at a door.
+--- @param why string
+local function rejoin(why)
+    connectNote("%s: joining room %s again", why, tostring(module.room))
+    if DesyncLog ~= nil and DesyncLog.event ~= nil then
+        DesyncLog.event("connection lost (%s): joining room %s again", why, tostring(module.room))
+    end
+    if module.isServer() or module.room == nil then
+        module.leave() -- (a simulation server opens its room again by itself, see tick)
+        return
+    end
+    module.connect({ t = "join" }, { inRun = module.isInRun(), atMenu = module.atTheMenu() })
+end
+
+--- ...and that did not work out.
+--- @param why string
+local function rejoinFailed(why)
+    toast("Could not get back into the room: " .. why)
+    errorf("could not get back into the room: %s", why)
+    module.leave()
+    module.lastError = why
 end
 
 --- @param ready boolean
@@ -1859,7 +2338,8 @@ end
 --- @param char integer?
 --- @param dest integer[]?
 function module.setReady(ready, char, dest)
-    sendToServer({ t = "ready", ready = ready, char = char, dest = dest })
+    sendToServer({ t = "ready", ready = ready, char = char, dest = dest,
+        house = House ~= nil and House.own() or nil })
 end
 
 --- Host only: ask the server to start the run for everyone.
@@ -1881,39 +2361,65 @@ end
 
 
 function module.requestStart(dest)
-    local msg = { t = "start", dest = dest }
-    sendToServer(msg)
+    module.lastErrorCode = nil -- what comes back now is the answer to this
+    sendToServer({ t = "start", dest = dest, house = House ~= nil and House.own() or nil, ln = module.lobbyN or 0 })
 end
 
 --- Host only: instant restart — the server re-rolls a seed and broadcasts a
 --- fresh run_start to the whole party. The nonce deduplicates resends (the
 --- caller repeats the request until run_start arrives, in case UDP eats one).
+--- `from` is the screen it was pressed on ("death", "level" or "camp", see
+--- EventSync.screenClass): a room's simulation server only takes a run it starts
+--- from the same one (dev89).
+--- `e`, the run it was asked for in or after, keeps one that is late from ending the next (dev131).
+--- `ln`, the last lobby that we have heard (here and in `start`): the relay starts nothing if somebody has come into the room since (dev133).
 --- @param nonce string?
-function module.requestRestart(nonce)
-    sendToServer({ t = "restart", n = nonce })
+--- @param from string?
+function module.requestRestart(nonce, from)
+    sendToServer({ t = "restart", n = nonce, from = from, e = module.otherRun or module.inputEpoch, ln = module.lobbyN or 0 })
 end
 
---- The run host asks the server to fold a readied late-joiner into the run at
---- the party's CURRENT floor (a mid-run join): the server re-runs the roster at
---- this floor on the host's seed, so everyone keeps their progress.
---- @param floor { w: integer, l: integer, t: integer }
---- @param seed { [1]: integer, [2]: integer }
---- @param ord integer
---- @param stateSync table? # host's run/player snapshot (level_count etc.) so the
----   joiner generates the SAME world — without it they'd use level_count 0
-function module.requestJoinFloor(floor, seed, ord, stateSync)
-    -- theme goes in `th`, NOT `t` — `t` is the message type ("joinfloor")
-    sendToServer({ t = "joinfloor", w = floor.w, l = floor.l, th = floor.t,
-                   a = seed[1], b = seed[2], ord = ord, st = stateSync })
+--- Simulation server only: say where our game is -- "camp", "death", "level" (in a
+--- run) or "other" (see EventSync.screenClass). The relay starts a run with us only
+--- when we are on the players' screen, and waits a moment while we get there.
+---
+--- On its way back into a run (src/serverReturn.lua) also which try this is, and how it went:
+--- `ok` 1 for good, 0 for given up, nil for not known yet.
+--- @param where string
+--- @param try integer?
+--- @param ok integer?
+--- @param why string?
+function module.reportWhere(where, try, ok, why)
+    sendToServer({ t = "at", w = where, b = try, ok = ok, why = why })
 end
 
---- @param handoff boolean? # true = ask the server to keep the room open for the
----   players still in the run (End Adventure give-up): a private room hands its
----   host role to the next player instead of closing. Default closes a private
----   room when its host leaves, as before.
-function module.leave(handoff)
+--- Ask the relay for frames of one slot's input that never
+--- arrived (it keeps every input it relays). See InputSync's requestFill.
+--- @param slot integer
+--- @param s integer # the screen's lockstep sequence
+--- @param f integer # the first frame offset wanted
+function module.requestFill(slot, s, f)
+    sendToServer({ t = "fill", slot = slot, s = s, f = f, epoch = module.inputEpoch })
+end
+
+--- Simulation server only: step out of the run in progress (it fell out of step).
+--- The relay hands the world host's role to a player and tells everyone (`sim_out`);
+--- the server comes back for the next run. Resent by EventSync until that arrives.
+--- @param why string
+function module.resign(why)
+    sendToServer({ t = "resign", why = why })
+end
+
+--- Out of the room. It stays for whoever is in it, and so does their run (dev131): until then a
+--- private room closed with its host, except for one who had ended their adventure (`ho`, which
+--- a relay before 1.0.35 still goes by). Said three times, because nobody answers.
+function module.leave()
+    -- (not when it has stopped answering us: then it is of no use to anybody)
+    local others = module.rejoining == nil and #module.lobbyPlayers > (module.isServer() and 0 or 1)
     if module.phase ~= PHASE.IDLE then
-        pcall(sendToServer, { t = "leave", ho = handoff and 1 or nil })
+        for _ = 1, 3 do
+            pcall(sendToServer, { t = "leave", ho = 1 })
+        end
     end
     -- ...and the player's own save data, if they were borrowing the host's.
     -- Here rather than on a timer: leaving is the moment the loan ends, and a
@@ -1924,13 +2430,17 @@ function module.leave(handoff)
     module.phase = PHASE.IDLE
     module.room = nil
     module.slot = 0
+    pendingHello = nil
+    module.rejoining, module.backFromRun, module.ending, module.lobbyN = nil, nil, nil, nil
     module.lobbyPlayers = {}
+    module.lobbySim = nil
+    module.simHold, module.awaitsHost = false, nil
     module.playerNames = {}
     module.roomStarted = nil
     module.roomPublic = nil
     module.serverForwardsLogs = false
     resetChannel()
-    stopLaunchedProcesses()
+    stopLaunchedProcesses(others)
     route = nil
     serverEndpoint = nil
 end
@@ -1941,7 +2451,7 @@ function module.backToLobby()
     if not module.isInRun() then
         return
     end
-    sendToServer({ t = "reset" })
+    sendToServer({ t = "reset", e = module.inputEpoch })
     module.phase = PHASE.LOBBY
     module.playerNames = {}
 end
@@ -1950,16 +2460,57 @@ end
 --- playing (the server stands my slot still for them). The run is over for
 --- everyone only once all players have ended. Unlike backToLobby this never
 --- reopens the room out from under the players still in the run.
-function module.endMyRun()
-    if not module.isInRun() then
+---
+--- Asked again until the relay has said how the run went on (`ended`, dev131): one lost datagram
+--- and the others waited for our input until we were timed out.
+--- @param s integer? # everybody died on this game: the screen and
+--- @param f integer? # the frame, for the relay to tell if the others' games got past it
+--- @param e integer? # a run that this game was let into, and may not be in yet (src/joins.lua)
+--- @param why string? # ...and why that did not work out (Joins.FAULTS)
+function module.endMyRun(s, f, e, why)
+    if not module.isInRun() and e == nil then
         return
     end
-    sendToServer({ t = "endrun" })
-    module.phase = PHASE.LOBBY
-    module.playerNames = {}
+    local msg = { t = "endrun", e = e or module.inputEpoch, s = s, f = f, why = why, at = nowMs() }
+    if not module.isServer() then
+        module.ending = { msg = msg, e = msg.e, sinceMs = nowMs(), sentMs = nowMs() }
+    end
+    sendToServer(msg)
+    if module.isInRun() then
+        module.phase = PHASE.LOBBY
+        module.playerNames = {}
+    end
 end
 
---- Are we the lobby host (lowest occupied slot)?
+--- The run we ended: "over" for everyone, "on" without us, or "wait": nobody else's game has got to
+--- where ours ended. nil: no answer yet (a relay before 1.0.35 never gives one).
+--- @return string?
+function module.endAnswer()
+    return module.ending ~= nil and module.ending.st or nil
+end
+
+--- "1.0.36" as a number, to tell which of two relays is older. nil: that is no version.
+--- @param version any
+--- @return integer?
+function module.versionNumber(version)
+    local major, minor, patch = tostring(version):match("^(%d+)%.(%d+)%.(%d+)$")
+    return major ~= nil and tonumber(major) * 1000000 + tonumber(minor) * 1000 + tonumber(patch) or nil
+end
+
+--- Does this relay give one? From 1.0.35 on, always: no answer means that it does not hear us.
+--- @return boolean
+function module.answersEnds()
+    return (module.versionNumber(module.serverVersion) or 0) >= 1000035
+end
+
+--- Does it take the run's time with a door (`tt` in `floor_go`, and in `v` of `tready`)? One before 1.0.40 refuses a door that
+--- has something in it that it does not know, and everybody would stand there until they give up.
+--- @return boolean
+function module.takesRunTime()
+    return (module.versionNumber(module.serverVersion) or 0) >= 1000040
+end
+
+--- Are we the lobby host? That is the first of the lobby's list: who has been in the room longest.
 --- @return boolean
 function module.isHost()
     for _, player in ipairs(module.lobbyPlayers) do
@@ -1977,11 +2528,42 @@ end
 
 -- -------------------------------------------------------------- inbound
 
+-- QVVL ran dev111 on relay 1.0.18. Six frames into the new 1-1 the
+-- server and slot 2 already had slot 1's previous inputs through 234.
+-- Both screens were sequence 1. Keeping the first arrival is safe only
+-- if all games and the relay agree which run the packet belongs to.
+--- @param reason string # one line of the menu
+--- @param code string? # for the menu's own logic
+local function rejectUnscopedRun(reason, code)
+    connectNote("refused unsafe run in room %s on relay %s: %s",
+        tostring(module.room), tostring(module.serverVersion), reason)
+    pendingHello = nil
+    module.leave()
+    module.inputEpoch = nil
+    module.lastErrorCode = code or "input_epoch_required"
+    module.lastError = reason
+    module.phase = PHASE.ERROR
+    -- An unattended simulation server retries every five seconds.
+    if not module.isServer() or not serverVersionWarned then
+        serverVersionWarned = true
+        errorf("%s", reason)
+        toast(reason)
+    end
+end
+
 local function applyReadyEvents()
     while bufferedIn[appliedSeq + 1] ~= nil do
         local event = bufferedIn[appliedSeq + 1]
         bufferedIn[appliedSeq + 1] = nil
         appliedSeq = appliedSeq + 1
+        -- Check the actual negotiation too. A current relay can still
+        -- send a legacy start if one participant lacks inputv. The ID is
+        -- the reliable event number, even on same-seed restarts and joins.
+        if event.k == "run_start" and (event.slot ~= 0 or type(event.p) ~= "table"
+            or event.p.epoch ~= appliedSeq) then
+            rejectUnscopedRun("Invalid run ID. Update the relay and all games, including test players.")
+            return
+        end
         local handler = eventHandlers[event.k]
         if handler ~= nil then
             SafeCall("netCore:event." .. tostring(event.k), handler, event.p, event.slot or 0)
@@ -2023,13 +2605,24 @@ local function handleMessage(msg)
     lastRxMs = nowMs()
     local msgType = msg.t
     rxSeen[tostring(msgType)] = (rxSeen[tostring(msgType)] or 0) + 1
+    -- What was still under way as this game left a room is not for the one it is in now. The numbers
+    -- begin anew in each: a stray lobby would count as the latest for good, a stray event as theirs.
+    -- (No room yet: the relay says both again.)
+    if (msg.h or module.connectionId) ~= module.connectionId
+        or (msgType == "event" or msgType == "lobby") and (msg.room or module.room) ~= module.room then
+        return
+    end
     if msgType == "event" then
         local seq = math.floor(tonumber(msg.seq) or 0)
         if seq <= appliedSeq then
             sendToServer({ t = "ack", seq = appliedSeq }) -- our previous ack was lost
         else
             bufferedIn[seq] = msg
-            applyReadyEvents()
+            -- UDP can deliver a start before our slot and the late-join
+            -- baseline. Wait for the join reply before applying any events.
+            if module.phase ~= PHASE.CONNECTING then
+                applyReadyEvents()
+            end
         end
     elseif msgType == "state" then
         if stateHandler ~= nil and msg.slot ~= module.slot then
@@ -2040,16 +2633,40 @@ local function handleMessage(msg)
             local kindHandler = type(msg.d) == "table" and worldKindHandlers[msg.d.k] or nil
             if kindHandler ~= nil then
                 SafeCall("netCore:worldKindHandler", kindHandler, msg.slot, msg.d)
-            elseif worldHandler ~= nil then
+            elseif worldHandler ~= nil and msg.epoch == module.inputEpoch then
                 SafeCall("netCore:worldHandler", worldHandler, msg.slot, msg.d)
             end
         end
     elseif msgType == "event_ack" then
         pendingOut[math.floor(tonumber(msg.cseq) or 0)] = nil
     elseif msgType == "joined" then
+        if module.phase ~= PHASE.CONNECTING then
+            return -- a duplicate hello reply cannot change a live session
+        end
+        -- The code goes into the command line of the test players and into a file. Letters and digits,
+        -- or it is no answer of a relay.
+        if type(msg.room) ~= "string" or #msg.room > 8 or not msg.room:match("^%w+$") then
+            return
+        end
         module.room = msg.room
         module.slot = math.floor(tonumber(msg.slot) or 0)
         pendingHello = nil
+        module.serverVersion = type(msg.srv) == "string" and msg.srv or nil
+        -- Catch old deployments before publishing a room code or launching local helpers. One that
+        -- is newer is updated on its own, and says itself when it is too new for us (`old_game`).
+        local number = module.versionNumber(module.serverVersion)
+        if number == nil or number < module.versionNumber(module.OLDEST_RELAY) then
+            rejectUnscopedRun(string.format("This server is too old (%s). It has to be updated to %s.",
+                module.serverVersion or "no version", EXPECTED_SERVER_VERSION), "old_server")
+            return
+        end
+        module.phase = PHASE.LOBBY
+        module.serverIdRefused = 0
+        if module.rejoining ~= nil then
+            module.backFromRun = module.rejoining.inRun or nil
+            module.rejoining = nil
+            toast("Back in the room")
+        end
         -- late-join baseline: when dropping into a game already in progress the
         -- server starts our reliable channel at `base` so we don't replay the
         -- whole run's event backlog. Adopt it (once, on the initial join) and
@@ -2057,42 +2674,71 @@ local function handleMessage(msg)
         local base = math.floor(tonumber(msg.base) or 0)
         if base > appliedSeq then
             appliedSeq = base
-            applyReadyEvents()
+            for n in pairs(bufferedIn) do
+                if n <= base then bufferedIn[n] = nil end
+            end
         end
-        if module.phase == PHASE.CONNECTING then
-            module.phase = PHASE.LOBBY
+        if base > 0 or next(bufferedIn) ~= nil then
+            applyReadyEvents()
+            if not module.isActive() then return end
+        end
+        if module.isServer() then
+            SafeCall("netCore:serverRoomOpened", function()
+                local f = io.open(SERVER_ROOM_FILE, "w")
+                if f ~= nil then
+                    f:write(tostring(module.room), "\n")
+                    f:close()
+                end
+                connectNote("simulation server: running room %s as slot %d",
+                    tostring(module.room), module.slot)
+                toast(string.format("SIMULATION SERVER -- room %s", tostring(module.room)))
+            end)
         end
         -- WHICH SERVER ARE WE ACTUALLY TALKING TO? Half of this mod runs in a
         -- separate process, and hosting on a REMOTE server (the official one, or
         -- a friend's) means that half is whatever is deployed there — not what
         -- you just updated. Every server-side fix is then simply missing, and it
         -- surfaces as a client-side mystery. Say so plainly instead: a stale
-        -- server is otherwise indistinguishable from a bug in the game.
-        module.serverVersion = type(msg.srv) == "string" and msg.srv or nil
+        -- server is otherwise indistinguishable from a bug in the game. A newer one is not
+        -- the player's business (dev132): the official server is updated on its own.
         module.serverForwardsLogs = msg.logs == true
-        if module.serverVersion ~= EXPECTED_SERVER_VERSION and not serverVersionWarned then
+        if number > module.versionNumber(EXPECTED_SERVER_VERSION) then
+            connectNote("the server runs %s, this mod was tested with %s", module.serverVersion,
+                EXPECTED_SERVER_VERSION)
+        elseif number < module.versionNumber(EXPECTED_SERVER_VERSION) and not serverVersionWarned then
             serverVersionWarned = true
-            local shown = module.serverVersion or "older than 1.0.63"
-            errorf("server is running %s but this mod needs server %s — server-side fixes are NOT active",
+            local shown = module.serverVersion
+            errorf("server is running %s, this mod was tested with %s",
                 shown, EXPECTED_SERVER_VERSION)
-            toast(string.format("Server is v%s, needs v%s — update the server",
+            toast(string.format("Server is v%s, tested with v%s",
                 shown, EXPECTED_SERVER_VERSION))
             if DesyncLog ~= nil then
-                DesyncLog.event("SERVER VERSION MISMATCH: server %s vs mod %s (server-side fixes absent)",
-                    shown, meta.version)
+                DesyncLog.event("SERVER VERSION MISMATCH: server %s vs expected %s",
+                    shown, EXPECTED_SERVER_VERSION)
             end
         end
         -- testing on your own: now that the room code exists, put a second
         -- player in it (no-op unless the option is on; idempotent per room)
         -- explicit > 0: this is a COUNT now, and 0 is truthy in Lua
-        if (tonumber(module.config.testPlayer) or 0) > 0 then
+        if module.testPlayers() > 0 then
             module.launchTestPlayer()
         end
     elseif msgType == "lobby" then
+        -- numbered since relay 1.0.35: one that was overtaken on the way tells what is no longer so
+        local n = math.tointeger(tonumber(msg.n))
+        if n ~= nil and module.lobbyN ~= nil and n < module.lobbyN then
+            return
+        end
+        module.lobbyN = n
         module.lobbyPlayers = msg.players or {}
+        module.lobbySim = type(msg.sim) == "table" and msg.sim or nil
+        module.simHold = msg.hold == true
+        module.awaitsHost = msg.awaits
         if msg.started ~= nil then
             module.roomStarted = msg.started and true or false
         end
+        -- who comes into the run that is on at its next door. nil: nobody can
+        module.roomJoins = type(msg.joins) == "table" and msg.joins or nil
         if msg.public ~= nil then -- authoritative: overrides the connect-time guess
             module.roomPublic = msg.public and true or false
         end
@@ -2107,9 +2753,30 @@ local function handleMessage(msg)
                 module.pingStale = true
             else
                 module.pingMs = rtt
+                module.pingSample = math.floor(sentAt)
                 module.pingStale = false
             end
         end
+    elseif msgType == "ended" then
+        if module.ending ~= nil and msg.e == module.ending.e then
+            module.ending.st = msg.st
+        end
+    elseif msgType == "gone" then
+        -- the relay does not know this connection of ours (any more)
+        if module.isActive() and msg.h == module.connectionId then
+            rejoin("the server does not know this game any more")
+        end
+    elseif msgType == "error" and msg.err == "id_in_use" and module.phase == PHASE.CONNECTING
+        and pendingHello ~= nil then
+        -- Another game of this computer has our id and is in a room: two of them run from one pack
+        -- folder, or from copies of it. This one takes another, for this launch. The connection is a new
+        -- one with it: this answer can come twice, and we would take one id after the other, and be in
+        -- the room under one that we do not use any more.
+        connectNote("another running game has our id: taking a new one for this launch")
+        cid = newId()
+        pendingHello.h = newConnection()
+        helloSentMs = nowMs()
+        sendToServer(pendingHello)
     elseif msgType == "error" then
         pendingHello = nil
         module.lastErrorCode = tostring(msg.err) -- raw code, for the menu's flow logic
@@ -2134,22 +2801,32 @@ local function handleMessage(msg)
             module.lastError = "No room with that code on this server"
         elseif msg.err == "room_full" then
             module.lastError = "That room is full"
-        elseif msg.err == "already_started" then
-            module.lastError = "That run already started"
         elseif msg.err == "no_started_game" then
             module.lastError = "No games in progress to join right now"
-        elseif msg.err == "host_left" then
-            module.lastError = "The host closed the room"
+        elseif msg.err == "code_taken" then
+            module.lastError = "That room code is already in use on this server"
+        elseif msg.err == "sim_in_use" then
+            module.serverIdRefused = module.serverIdRefused + 1
+            module.lastError = "Another game runs this server's room; trying again"
+        elseif msg.err == "sim_needs_own_room" then
+            module.lastError = "A simulation server can only run a room of its own"
+        elseif msg.err == "server_full" then
+            module.lastError = "This server is full right now. Try again later."
+        elseif msg.err == "too_many_here" then
+            module.lastError = "Too many rooms or players from your network on this server"
+        elseif msg.err == "slow_down" then
+            module.lastError = "Too many wrong room codes. Wait a minute and try again."
+        elseif msg.err == "old_game" then
+            module.lastError = "This server needs a newer Modded Online. Update the mod."
+        end
+        if module.rejoining ~= nil then
+            rejoinFailed(msg.err == "no_such_room" and "the server has no such room any more" or module.lastError)
+            return
         end
         if module.phase == PHASE.CONNECTING then
             module.phase = PHASE.IDLE
         end
         errorf("server error: %s", module.lastError)
-        if msg.err == "host_left" and module.isActive() then
-            -- the session is gone: leave cleanly (this also closes the
-            -- auto-launched bridge); eventSync notices and cleans up the run
-            module.leave()
-        end
     else
         local handler = serverHandlers[tostring(msgType)]
         if handler ~= nil then
@@ -2226,19 +2903,33 @@ local function reportChannelSilence()
 end
 
 local function tick()
+    pump()
     if module.phase == PHASE.IDLE or module.phase == PHASE.ERROR then
         if #rxQueue > 0 then
             rxQueue = {}
         end
+        if module.isServer() and nowMs() >= serverRetryAtMs and module.serverScreenReady() then
+            serverRetryAtMs = nowMs() + SERVER_RETRY_MS
+            SafeCall("netCore:serverConnect", module.serveRoom)
+        end
         return
     end
-    -- swap the queue first so the udp callback can keep appending while we work
+    if module.isCut("wait") then
+        return
+    elseif module.isCut("both") then
+        rxQueue = {}
+    end
+    -- swap the queue first so that a udp callback can keep appending while we work
     local batch = rxQueue
     rxQueue = {}
     for _, raw in ipairs(batch) do
         local msg = NetJson.decode(raw)
         if type(msg) == "table" then
             SafeCall("netCore:handleMessage", handleMessage, msg)
+            -- leave() clears the queue, but this batch was already detached.
+            if module.phase == PHASE.IDLE or module.phase == PHASE.ERROR then
+                return
+            end
         end
     end
 
@@ -2250,11 +2941,24 @@ local function tick()
         pingStalled = true
     end
     lastTickMs = now
+    if module.rejoining ~= nil and now - connectStartMs > REJOIN_TIMEOUT_MS then
+        rejoinFailed("Connection to server lost")
+        module.phase = PHASE.ERROR
+        return
+    elseif module.rejoining ~= nil and not module.rejoining.atMenu and module.atTheMenu() then
+        module.leave() -- they have had enough of it
+        return
+    end
     if module.phase == PHASE.CONNECTING and pendingHello ~= nil then
-        if now - connectStartMs > CONNECT_TIMEOUT_MS then
+        if module.rejoining == nil and now - connectStartMs > CONNECT_TIMEOUT_MS then
             pendingHello = nil
             module.lastError = "Could not reach the server"
-            if launchedBridge then
+            if own ~= nil then
+                local why = SOCKET_FAULTS[own.fault]
+                module.lastError = module.lastError .. (why ~= nil and ": " .. why or "")
+                connectNote("nothing from %s in %d s, error of the socket: %s", own.to, CONNECT_TIMEOUT_MS // 1000,
+                    tostring(own.fault or "none"))
+            elseif route ~= nil and route.bridged then
                 local short, detail = bridgeReport()
                 module.lastError = "Could not reach the server: " .. short
                 connectNote("could not reach the server: %s -- %s", short, detail)
@@ -2265,6 +2969,15 @@ local function tick()
         elseif now - helloSentMs >= HELLO_RETRY_MS then
             helloSentMs = now
             sendToServer(pendingHello)
+            -- (its log only where we go through it now, and only what it says about this name: the last one's is still there when
+            -- we host on this PC, and also where Windows does not let us delete it, because that one still runs)
+            local said = route ~= nil and route.bridged and lastLineOf(BRIDGE_LOG) or ""
+            local nobody = "no address for " .. serverEndpoint.host .. ": "
+            if said:sub(1, #nobody) == nobody then
+                pendingHello, module.phase = nil, PHASE.IDLE
+                module.lastError = NOBODY_THERE:format(serverEndpoint.host)
+                connectNote("the bridge: %s", said)
+            end
         end
     end
     -- ASCENDING cseq, never pairs(): the server takes our reliable events in
@@ -2283,10 +2996,26 @@ local function tick()
     module.flushEvents(now)
     if now - lastPingMs >= HEARTBEAT_MS then
         lastPingMs = now
-        pingStalled = false -- fresh window: judge the reply on its own merits
         -- report our latest measured round-trip so the server can size the
         -- run's lockstep input delay to the lobby's worst connection
-        sendToServer({ t = "ping", at = now, ping = module.pingMs })
+        -- One distinct, usable pong per sample. A missed pong or a load
+        -- spanning the measurement must never qualify a link as stable.
+        -- `h` and `port`: if the relay does not know us any more, it can say so (`gone`). Not
+        -- while we are still saying hello: this may be there first.
+        -- `ln`: the lobby as we know it (0: none has come yet), so that one that was lost comes again.
+        sendToServer({ t = "ping", at = now, ping = module.pingMs,
+            sample = not pingStalled and not module.pingStale and module.pingSample or nil,
+            h = module.isActive() and module.connectionId or nil, port = replyPort(), ln = module.lobbyN or 0,
+            clk = modsClock() })
+        module.pingSample = nil
+        pingStalled = false -- fresh window for the next reply
+    end
+    local ending = module.ending
+    if ending ~= nil and module.roomStarted ~= false and now - ending.sentMs >= ENDED_RETRY_MS
+        and (ending.st == "wait"
+            or ending.st == nil and (now - ending.sinceMs < ENDED_GIVE_UP_MS or module.answersEnds())) then
+        ending.sentMs = now
+        sendToServer(ending.msg)
     end
     -- A screen change is pending or a fade is in flight: the heavy, callback-free
     -- part is about to start, so warn the server now — afterwards we cannot.
@@ -2304,10 +3033,7 @@ local function tick()
         end
     end
     if module.isActive() and now - lastRxMs > TIMEOUT_MS then
-        module.lastError = "Connection to server lost"
-        errorf("server timed out")
-        module.leave()
-        module.phase = PHASE.ERROR
+        rejoin(string.format("nothing from the server for %d s", TIMEOUT_MS // 1000))
     end
 end
 

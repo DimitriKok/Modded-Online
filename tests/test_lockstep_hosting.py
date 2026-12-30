@@ -272,7 +272,10 @@ def test_a_timeout_fires_once_after_its_frames_of_world(hosted):
             rt.execute("sim = sim + 1")
         rt.execute(f"update({'true' if c == 'h' else 'false'})")
     assert [int(v) for v in rt.eval("firedOnSim").values()] == [3]
-    assert len(list(rt.eval("globalTimers").keys())) == 0, "the poll outlived its timeout"
+    _, waiting = rt.eval("ModHost.hostedTimerCount()")
+    assert int(waiting) == 0, "the timeout outlived its firing"
+    # the engine keeps one timer of ours, which runs every hosted one (dev99)
+    assert len(list(rt.eval("globalTimers").keys())) == 1
 
 
 def test_in_solo_a_timeout_fires_where_the_engines_would(hosted):

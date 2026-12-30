@@ -53,6 +53,15 @@ def test_it_reads_exactly_like_the_gen_lines(tmp_path):
     assert gen.endswith("prng " + engage)
 
 
+def test_the_gen_lines_say_where_the_mods_count_of_frames_is(tmp_path):
+    """`get_frame()` of the hosted mods: the same in both logs, or what they do every so-and-so-many frames comes at other moments (dev139)."""
+    for extra, said in (("", "-"), ("Determinism = { clockNow = function() return nil end }", "-"),
+                        ("Determinism = { clockNow = function() return 5600 end }", "5600")):
+        (tmp_path / said).mkdir(exist_ok=True)
+        gen = next(line for line in floor_block(tmp_path / said, extra) if "gen[post]" in line)
+        assert f" lc=4 clk={said} pet=" in gen
+
+
 def test_the_water_probes_lines_go_inside_the_block(tmp_path):
     """dev76's measurement lines sit in the floor's own block, after the histogram."""
     rt = trace.runtime(tmp_path)

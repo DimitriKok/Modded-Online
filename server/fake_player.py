@@ -159,6 +159,9 @@ class FakePlayer(asyncio.DatagramProtocol):
         # reliable channel: cumulative ack of the highest contiguous seq applied
         self.applied = set()
         self.ack_high = 0
+        self.start_seq = 0
+        self.input_epoch = None
+        self.ready_screen = 0
 
         # lockstep state: where your game is, and how far we have committed
         self.seq = 0          # the screen sequence your game is on
@@ -203,7 +206,9 @@ class FakePlayer(asyncio.DatagramProtocol):
         # the game without colliding with its listen port -- two clients sharing
         # one listen port is exactly the case the mod warns scrambles slots.
         self.send({"t": "join", "name": self.args.name, "port": 0,
-                   "mod": self.mod_name, "modv": self.mod_version})
+                   "mod": self.mod_name, "modv": self.mod_version, "inputv": 1, "floorv": 1, "gearv": 1,
+                   "supplyv": 1, "healthv": 1, "goldv": 1, "dicev": 1, "takev": 2, "worldv": 2,
+                   "coverv": 1, "noworld": 1})
 
     # -------------------------------------------------------------- receive
 
@@ -254,12 +259,11 @@ class FakePlayer(asyncio.DatagramProtocol):
             log("run ended — back in the lobby")
         # Ready at the SAME camp door as the host, or the mod's lobby check
         # ("everyone must ready at the same door") never passes and the run
-        # cannot start. Slot order is join order, so the lowest slot is the host.
+        # cannot start. The host is the first of the list.
         players = msg.get("players") or []
         self.roster = {p["slot"] for p in players
                        if isinstance(p, dict) and isinstance(p.get("slot"), int)}
-        host = min((p for p in players if isinstance(p, dict) and "slot" in p),
-                   key=lambda p: p["slot"], default=None)
+        host = next((p for p in players if isinstance(p, dict) and "slot" in p), None)
         if host is not None and host.get("slot") != self.slot:
             self.dest = host.get("dest")
         mine = next((p for p in players
@@ -267,10 +271,9 @@ class FakePlayer(asyncio.DatagramProtocol):
         if mine is not None:
             self.am_ready = bool(mine.get("ready"))
             if not self.am_ready:
-                # Deliberately NOT gated on the run being unstarted. Readying up
-                # while a run is in progress is exactly how the server folds a
-                # late-joiner into the party at the host's next floor, and it is
-                # also how we get back in after the host ends an adventure.
+                # Deliberately NOT gated on the run being unstarted: who readies up
+                # while a run is on is in the next one. (Not at a door of this one, as a
+                # real game is. There is no game here that could load its floor.)
                 self.send_ready()
 
     def on_error(self, msg):
@@ -308,11 +311,24 @@ class FakePlayer(asyncio.DatagramProtocol):
             self.ack_high += 1
         self.send({"t": "ack", "seq": self.ack_high})
         kind = str(msg.get("k"))
-        if kind == "restart_vote" and first_time:
+        if kind == "restart_vote" and first_time and seq > self.start_seq:
             self.on_restart_vote(msg.get("slot"))
-        if kind == "run_start" and first_time:
+        if kind == "tready" and first_time and seq > self.start_seq and msg.get("slot") != self.slot:
+            # No game of our own to leave the transition. Follow the first
+            # real player, once per door, on the same reliable queue as votes.
+            p = msg.get("p")
+            if (isinstance(p, dict) and self.input_epoch is not None and p.get("e") == self.input_epoch
+                    and type(p.get("s")) is int and p["s"] > self.ready_screen and "k" in p):
+                self.ready_screen = p["s"]
+                self.queue_event("tready", p, epoch=self.input_epoch)
+        if kind == "run_start" and first_time and seq > self.start_seq:
             # The authoritative "a run begins now". The host's frame sequence
             # counter restarts here, so the mirror must forget where it was.
+            # QVVL: the same screen number can belong to two runs.
+            # A reordered old start cannot switch us back to its ID.
+            self.start_seq = seq
+            self.input_epoch = (msg.get("p") or {}).get("epoch")
+            self.ready_screen = 0
             self.reset_mirror()
             # NOT clearing the outbox: the server accepts client events strictly
             # in order and silently drops anything that leaves a gap, so
@@ -338,7 +354,7 @@ class FakePlayer(asyncio.DatagramProtocol):
     def on_peer_state(self, d):
         """Your game's input datagram: {s: screen sequence, f: first frame,
         i: [buttons...]}. It tells us where the simulation has got to."""
-        if not isinstance(d, dict):
+        if not isinstance(d, dict) or d.get("epoch") != self.input_epoch:
             return
         buttons, seq, base = d.get("i"), d.get("s"), d.get("f")
         if not isinstance(buttons, list) or not isinstance(seq, int) or not isinstance(base, int):
@@ -379,10 +395,8 @@ class FakePlayer(asyncio.DatagramProtocol):
     def extend_inputs(self):
         """Commit our (constant) input from just behind your game to well ahead.
 
-        RUNNING AHEAD IS ONLY SOUND BECAUSE THE INPUT IS CONSTANT. Your game
-        overwrites whatever it already held for a frame when a later datagram
-        covers it again, and by then it may already have SIMULATED that frame --
-        so re-sending a frame with a DIFFERENT value would fork the two worlds.
+        RUNNING AHEAD IS ONLY SOUND BECAUSE THE INPUT IS CONSTANT. The relay
+        commits the first value for each frame, even one far in the future.
         Every frame we send carries the same `--hold` value, so a re-send can
         never change a decision. Anything that varies the input over time has to
         stop running ahead and go back to committing one frame at a time.
@@ -393,6 +407,8 @@ class FakePlayer(asyncio.DatagramProtocol):
         top = self.host_high + LEAD_FRAMES
         self.window = {"t": "state", "d": {"s": self.seq, "f": base,
                                            "i": [self.args.hold] * (top - base + 1)}}
+        if self.input_epoch is not None:
+            self.window["d"]["epoch"] = self.input_epoch
         self.win_base = base
         self.sent_high = top
         self.send(self.window)
@@ -440,13 +456,16 @@ class FakePlayer(asyncio.DatagramProtocol):
             self.voted_this_round = False
             self.round_started_at = 0.0
 
-    def cast_restart_vote(self):
+    def queue_event(self, kind, payload, **fields):
         cseq = self.next_cseq
         self.next_cseq += 1
         # The server requires client events strictly in order and drops any gap,
         # so this is held in the outbox and re-sent until it is acked.
-        self.outbox[cseq] = {"t": "event", "cseq": cseq, "k": "restart_vote", "p": {}}
+        self.outbox[cseq] = {"t": "event", "cseq": cseq, "k": kind, "p": payload, **fields}
         self.send(self.outbox[cseq])
+
+    def cast_restart_vote(self):
+        self.queue_event("restart_vote", {})
         log("restart vote seen — voting yes")
 
     def send_ready(self):

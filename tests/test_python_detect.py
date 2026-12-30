@@ -31,6 +31,8 @@ function errorf(fmt, ...) said[#said + 1] = string.format(fmt, ...) end
 function SafeCall(_, fn, ...) return fn(...) end
 function get_ms() return 0 end
 function toast(text) toasts[#toasts + 1] = text end
+released = false
+function IsRelease() return released end
 function PackDir() return "fyi.modded-online" end
 function PackPath(rest) return "Mods/Packs/fyi.modded-online/" .. rest end
 function PackPathWin(rest) return (PackPath(rest):gsub("/", "\\\\")) end
@@ -145,7 +147,7 @@ def test_the_store_placeholder_is_still_not_python(machine):
     assert len(said(rt)) == 1
     assert 'tick "Add python.exe to PATH"' in said(rt)[0]
     assert "Proton" not in said(rt)[0]
-    assert toasts(rt) == ["Python is required to play online — opening the download page"]
+    assert toasts(rt) == ["Python is needed for that — opening the download page"]
     assert ran(rt) == ['start "" "https://www.python.org/downloads/"']
 
 
@@ -199,8 +201,9 @@ def test_proton_with_no_windows_python_says_what_to_install_and_where(machine):
     assert "Python for Windows is not installed in Spelunky 2's Proton prefix" in message
     assert "cannot use Linux's python3" in message
     assert "protontricks-launch --appid 418530" in message
-    assert "Playing on Linux" in message
-    assert toasts(rt) == ["Python for Windows is needed inside Proton — see README.md"]
+    assert 'HOSTING.md, "On your own PC", has the steps' in message
+    assert '\n## On your own PC\n' in (PACK / "HOSTING.md").read_text(encoding="utf-8")
+    assert toasts(rt) == ["Python for Windows is needed inside Proton for that — see HOSTING.md"]
     assert "Proton" in str(rt.eval("Network.lastError"))
 
 

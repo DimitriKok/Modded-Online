@@ -194,6 +194,11 @@ function module.depth()
     return depth
 end
 
+--- What has to come before every callback of ours for an event, whichever of them the
+--- engine has first: ON value -> function. (determinism.lua notes the game as an update
+--- begins, before any of us changes it.)
+module.first = {}
+
 local hostedTraceback -- the message handler, below with the hosted errors
 local logOurError     -- below too
 --- The error a hosted callback raised on its way up through one of ours, which called
@@ -216,7 +221,12 @@ local raisedByMod = nil
 --- @param fn function
 --- @return function
 local function record(entry, fn)
+    local first, kind = module.first, entry.kind
     return function(...)
+        local before = first[kind]
+        if before ~= nil then
+            before()
+        end
         entry.lastRanMs = nowMs()
         raisedByMod = nil
         depth = depth + 1
@@ -518,13 +528,36 @@ function module.hosted(fn, label, offThread)
         depth = 0
         local startedAt = profiling and nowMs() or 0
         local batchedBefore = batchedMs
+        -- marked singly only with `full` in mo_trace.on: otherwise one mark for a run
+        -- of hosted callbacks (desyncLog, "how much of a hosted mod the trace marks")
+        local single = false
         if mark ~= nil then
-            DesyncLog.frameMark(mark)
+            if DesyncLog.hostedMark ~= nil then
+                single = DesyncLog.hostedMark(mark)
+            else
+                DesyncLog.frameMark(mark)
+                single = true
+            end
         end
         local firstArg = mark ~= nil and (...) or nil
+        -- the rollback self-test's random-stream probe (rollback.lua), while a trip
+        -- records: which of the mod's callbacks moved which of the game's streams
+        local rb = rawget(_G, "Rollback")
+        local probing = rb ~= nil and rb.probing ~= nil and rb.probing()
+        if probing then
+            if where == "?" then
+                where = hostedName(fn)
+            end
+            rb.probeAt("before mod " .. where .. suffix)
+        end
         local ok, value = xpcall(fn, hostedTraceback, ...)
+        if probing then
+            rb.probeAt("after mod " .. where .. suffix)
+        end
         if mark ~= nil then
-            DesyncLog.frameDone(mark)
+            if single then
+                DesyncLog.frameDone(mark)
+            end
             -- A hosted callback returning a TABLE is handing the engine a structure
             -- to consume, and the engine consumes it the instant we return. When the
             -- process dies immediately after such a callback -- which is exactly what
@@ -639,11 +672,19 @@ function module.sweep()
         end
         return 0, ""
     end
+    -- BSKU: when slot 1 crashed, slot 2 waited at 25:816. After five
+    -- seconds all eight POST_UPDATE callbacks were replaced. A blocked
+    -- update can have no POST_UPDATE at all. Give those callbacks their
+    -- full window from the end of the hold. Keep watching the gate itself.
+    local sync = rawget(_G, "InputSync")
+    local held = sync ~= nil and sync.heldFrame ~= nil and sync.heldFrame()
     local healed, names = 0, {}
     for index = 1, #entries do
         local entry = entries[index]
         local kindName = perFrame[entry.kind]
-        if kindName ~= nil and entry.lastRanMs > 0
+        if held and kindName == "POST_UPDATE" and entry.lastRanMs > 0 then
+            entry.lastRanMs = now
+        elseif kindName ~= nil and entry.lastRanMs > 0
             and now - entry.lastRanMs > (STALE_MS[kindName] or 5000) then
             -- Clear FIRST. If the callback turns out to have been alive and merely
             -- idle, this is what stops us ending up with two of it. The id could in
@@ -693,8 +734,7 @@ local function sweepTick()
             refused = host.refusedBareCount()
         end
         log.event(
-            "REVIVED %d of our callbacks that had stopped firing (%s) -- a hosted"
-            .. " mod's teardown reached them; lockstep continues"
+            "REVIVED %d of our callbacks that had stopped firing (%s)"
             .. " [bare clears refused so far: %d]",
             healed, names, refused)
     end

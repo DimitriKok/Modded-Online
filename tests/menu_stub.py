@@ -186,6 +186,8 @@ function engineUpdate(device)
     if engineOrder == "after_post" then engineRead() end
 end
 
+released = false
+function IsRelease() return released end
 Network = {
     config = { hideRoomCode = false, testPlayer = 0, autoSendLogs = false, autoSyncSave = false,
                debugMessages = false, firstRunDone = true, serverHost = "127.0.0.1",
@@ -198,6 +200,7 @@ Network = {
     lastErrorCode = nil,
     lobbyPlayers = {},
     MAX_TEST_PLAYERS = 3,
+    testPlayers = function() return released and 0 or math.floor(tonumber(Network.config.testPlayer) or 0) end,
     saves = 0,
     left = 0,
     launched = 0,
